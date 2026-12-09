@@ -215,6 +215,34 @@ defmodule MnemosyneEcto.NodeSerializerTest do
       assert %Tag{} = result
       assert result.label == "important"
     end
+
+    test "preserves aliases", %{adapter: adapter} do
+      node = %Tag{
+        id: "tag-1",
+        label: "elixir",
+        aliases: ["elixir-lang", "elixir language"],
+        links: Edge.empty_links(),
+        created_at: @created_at
+      }
+
+      row = NodeSerializer.to_row(node, @tenant_id, @repo_id, adapter)
+      result = NodeSerializer.from_row(row, adapter)
+
+      assert result.aliases == ["elixir-lang", "elixir language"]
+    end
+
+    test "defaults aliases to an empty list for rows stored without them", %{adapter: adapter} do
+      row = %{
+        id: "tag-1",
+        type: "tag",
+        data: %{"label" => "legacy"},
+        embedding: nil,
+        links: Edge.empty_links(),
+        created_at: @created_at
+      }
+
+      assert NodeSerializer.from_row(row, adapter).aliases == []
+    end
   end
 
   describe "intent node round-trip" do
@@ -279,6 +307,37 @@ defmodule MnemosyneEcto.NodeSerializerTest do
       row = NodeSerializer.to_row(node, @tenant_id, @repo_id, adapter)
 
       assert row.data == %{"proposition" => "test", "confidence" => 0.5}
+    end
+
+    test "normalizes created_at to UTC with microsecond precision", %{adapter: adapter} do
+      berlin = %DateTime{
+        year: 2026,
+        month: 1,
+        day: 1,
+        hour: 11,
+        minute: 0,
+        second: 0,
+        microsecond: {0, 0},
+        time_zone: "Europe/Berlin",
+        zone_abbr: "CET",
+        utc_offset: 3600,
+        std_offset: 0
+      }
+
+      for created_at <- [~U[2026-01-01 10:00:00Z], berlin] do
+        node = %Semantic{
+          id: "sem-1",
+          proposition: "test",
+          confidence: 0.5,
+          links: Edge.empty_links(),
+          created_at: created_at
+        }
+
+        row = NodeSerializer.to_row(node, @tenant_id, @repo_id, adapter)
+
+        assert row.created_at == ~U[2026-01-01 10:00:00.000000Z]
+        assert {:ok, _} = Ecto.Type.dump(:utc_datetime_usec, row.created_at)
+      end
     end
   end
 

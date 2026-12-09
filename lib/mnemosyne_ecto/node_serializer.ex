@@ -25,7 +25,7 @@ defmodule MnemosyneEcto.NodeSerializer do
     procedural: [:instruction, :condition, :expected_outcome, :return_score],
     subgoal: [:description, :parent_goal],
     source: [:episode_id, :step_index, :plain_text],
-    tag: [:label],
+    tag: [:label, :aliases],
     intent: [:description]
   }
 
@@ -53,7 +53,7 @@ defmodule MnemosyneEcto.NodeSerializer do
       data: serialize_data(node, fields),
       embedding: adapter.encode_embedding(node.embedding),
       links: node.links,
-      created_at: node.created_at
+      created_at: to_utc_usec(node.created_at)
     }
   end
 
@@ -81,10 +81,21 @@ defmodule MnemosyneEcto.NodeSerializer do
     end)
   end
 
+  # Keys absent from older rows fall back to the struct defaults.
   defp deserialize_data(data, fields) do
-    Map.new(fields, fn field ->
-      {field, Map.get(data, Atom.to_string(field))}
-    end)
+    for field <- fields, Map.has_key?(data, Atom.to_string(field)), into: %{} do
+      {field, Map.fetch!(data, Atom.to_string(field))}
+    end
+  end
+
+  # `created_at` may come from a caller-supplied `Trajectory.occurred_at`, which
+  # `:utc_datetime_usec` rejects unless it is UTC with microsecond precision.
+  defp to_utc_usec(nil), do: nil
+
+  defp to_utc_usec(%DateTime{} = datetime) do
+    utc = DateTime.shift_zone!(datetime, "Etc/UTC")
+    {microsecond, _precision} = utc.microsecond
+    %{utc | microsecond: {microsecond, 6}}
   end
 
   defp deserialize_links(links) when is_map(links) do
