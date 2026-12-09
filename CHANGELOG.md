@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.5.0...mnemosyne_ecto-v0.5.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **serializer:** persist tag aliases and normalize created_at for mnemosyne 0.10 ([1411fd1](https://github.com/edlontech/mnemosyne_ecto/commit/1411fd1e4f6ff6d650ab779326603ea99e213079))
+
 ## [0.5.0](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.4.1...mnemosyne_ecto-v0.5.0) (2026-11-13)
 
 
