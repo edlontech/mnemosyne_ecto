@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.5.1...mnemosyne_ecto-v0.6.0) (2026-12-11)
+
+
+### Features
+
+* **backend:** support mnemosyne 0.11 with get_nearest_nodes and get_tags_by_labels ([3c31ccc](https://github.com/edlontech/mnemosyne_ecto/commit/3c31ccc2fb9f9fe65ac70ab5d75ef56a0137b1fe))
+
 ## [0.5.1](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.5.0...mnemosyne_ecto-v0.5.1) (2026-12-09)
 
 
