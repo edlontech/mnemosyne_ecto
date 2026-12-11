@@ -65,6 +65,13 @@ defmodule MnemosyneEcto.Telemetry do
   Emitted when fetching all nodes of given types.
 
     * **Metadata:** `%{tenant_id: String.t(), repo_id: String.t(), node_types: [atom()]}`
+
+  ### `[:mnemosyne_ecto, :get_tags_by_labels]`
+
+  Emitted when looking up stored tags for tag deduplication.
+
+    * **Start metadata:** `%{tenant_id: String.t(), repo_id: String.t(), label_count: non_neg_integer()}`
+    * **Stop metadata:** `%{tag_count: non_neg_integer()}`
   """
 
   @prefix [:mnemosyne_ecto]

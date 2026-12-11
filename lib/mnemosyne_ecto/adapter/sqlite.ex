@@ -54,6 +54,30 @@ if Code.ensure_loaded?(Ecto.Adapters.SQLite3) do
     end
 
     @impl true
+    def order_by_distance(query, embedding) do
+      blob = embedding |> Float32.new() |> Float32.to_binary()
+
+      from n in query,
+        order_by:
+          fragment("vec_distance_cosine(?, vec_f32(?))", n.embedding, type(^blob, :binary))
+    end
+
+    @impl true
+    def where_tag_labels(query, labels) do
+      labels_json = JSON.encode!(labels)
+
+      from n in query,
+        where:
+          fragment(
+            "json_extract(?, '$.label') IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM json_each(?, '$.aliases') AS a WHERE a.value IN (SELECT value FROM json_each(?)))",
+            n.data,
+            ^labels_json,
+            n.data,
+            ^labels_json
+          )
+    end
+
+    @impl true
     def setup(_opts), do: :ok
 
     @impl true

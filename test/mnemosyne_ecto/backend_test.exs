@@ -545,6 +545,39 @@ defmodule MnemosyneEcto.BackendTest do
       {:ok, sem_node, _} = Backend.get_node("sem-1", state)
       refute MapSet.member?(sem_node.links.membership, "tag-1")
     end
+
+    test "cleans links of every neighbour and leaves the rest alone", %{state: state} do
+      cs = %Changeset{
+        additions: [
+          make_semantic("sem-1"),
+          make_semantic("sem-2"),
+          make_semantic("sem-3"),
+          make_tag("tag-1"),
+          make_tag("tag-2")
+        ],
+        links: [
+          {"sem-1", "tag-1", :membership},
+          {"sem-2", "tag-1", :membership},
+          {"sem-2", "tag-2", :membership},
+          {"sem-3", "tag-2", :membership}
+        ],
+        metadata: %{}
+      }
+
+      {:ok, state} = Backend.apply_changeset(cs, state)
+      assert {:ok, state} = Backend.delete_nodes(["sem-2", "tag-1"], state)
+
+      {:ok, nodes, _} = Backend.get_linked_nodes(["sem-1", "sem-3", "tag-2"], nil, state)
+      links = Map.new(nodes, &{&1.id, &1.links.membership})
+
+      assert links["sem-1"] == MapSet.new()
+      assert links["sem-3"] == MapSet.new(["tag-2"])
+      assert links["tag-2"] == MapSet.new(["sem-3"])
+    end
+
+    test "returns ok for an empty id list", %{state: state} do
+      assert {:ok, ^state} = Backend.delete_nodes([], state)
+    end
   end
 
   describe "find_candidates/6" do
@@ -728,6 +761,69 @@ defmodule MnemosyneEcto.BackendTest do
 
       assert {:ok, nodes, _} = Backend.get_nodes_by_type([:semantic, :episodic], state)
       assert length(nodes) == 2
+    end
+  end
+
+  describe "get_nearest_nodes/5" do
+    test "returns the nearest nodes of the given types per vector", %{state: state} do
+      cs = %Changeset{
+        additions: [
+          make_semantic("x-near", embedding: [1.0, 0.0, 0.0]),
+          make_semantic("x-mid", embedding: [0.8, 0.6, 0.0]),
+          make_semantic("y-near", embedding: [0.0, 1.0, 0.0]),
+          make_semantic("far", embedding: [0.0, 0.0, 1.0]),
+          make_semantic("not-asked", embedding: [1.0, 0.0, 0.0]),
+          make_tag("tag-1", embedding: [1.0, 0.0, 0.0])
+        ]
+      }
+
+      {:ok, state} = Backend.apply_changeset(cs, state)
+      ids = ["x-near", "x-mid", "y-near", "far", "tag-1"]
+
+      assert {:ok, nodes, ^state} =
+               Backend.get_nearest_nodes(
+                 ids,
+                 [:semantic],
+                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                 1,
+                 state
+               )
+
+      assert nodes |> Enum.map(& &1.id) |> Enum.sort() == ["x-near", "y-near"]
+      assert Enum.all?(nodes, &match?(%Semantic{embedding: [_, _, _]}, &1))
+    end
+
+    test "returns nothing for no ids", %{state: state} do
+      assert {:ok, [], _} = Backend.get_nearest_nodes([], [:semantic], [@embedding], 5, state)
+    end
+  end
+
+  describe "get_tags_by_labels/2" do
+    test "returns full tags whose label or alias matches a label", %{state: state} do
+      by_label = make_tag("tag-1", label: "feature flags", embedding: [1.0, 0.0, 0.0])
+      by_alias = %{make_tag("tag-2", label: "model context protocol") | aliases: ["mcp"]}
+      other = make_tag("tag-3", label: "database")
+      sem = make_semantic("sem-1")
+
+      cs = %Changeset{
+        additions: [by_label, by_alias, other, sem],
+        links: [{"sem-1", "tag-1", :membership}],
+        metadata: %{}
+      }
+
+      {:ok, state} = Backend.apply_changeset(cs, state)
+
+      assert {:ok, tags, ^state} = Backend.get_tags_by_labels(["feature flags", "mcp"], state)
+
+      assert tags |> Enum.map(& &1.id) |> Enum.sort() == ["tag-1", "tag-2"]
+      tag = Enum.find(tags, &(&1.id == "tag-1"))
+      assert tag.embedding == [1.0, 0.0, 0.0]
+      assert MapSet.member?(tag.links.membership, "sem-1")
+    end
+
+    test "returns no tags when nothing matches", %{state: state} do
+      {:ok, state} = Backend.apply_changeset(%Changeset{additions: [make_tag("tag-1")]}, state)
+      assert {:ok, [], _} = Backend.get_tags_by_labels(["nothing"], state)
     end
   end
 

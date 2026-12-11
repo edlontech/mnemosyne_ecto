@@ -36,6 +36,12 @@ defmodule MnemosyneEcto.Adapter do
             ) ::
               Ecto.Query.t()
 
+  @doc "Orders `query` by ascending cosine distance between the node embedding and `embedding`."
+  @callback order_by_distance(query :: Ecto.Query.t(), embedding :: [float()]) :: Ecto.Query.t()
+
+  @doc "Filters `query` to tags whose `data` label or any alias equals one of `labels`."
+  @callback where_tag_labels(query :: Ecto.Query.t(), labels :: [String.t()]) :: Ecto.Query.t()
+
   @doc "Engine-specific setup run before creating tables (e.g. `CREATE EXTENSION vector`). May be a no-op."
   @callback setup(opts :: keyword()) :: any()
 

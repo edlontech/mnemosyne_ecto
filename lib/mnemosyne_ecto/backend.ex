@@ -36,12 +36,13 @@ defmodule MnemosyneEcto.Backend do
 
   Callbacks whose behaviour spec includes `{:error, ...}` returns
   (`apply_changeset`, `get_ingestion`, `commit_ingestion`, `delete_ingestion`, `delete_nodes`,
-  `find_candidates`, `get_nodes_by_type`, `update_metadata`) catch exceptions and return
+  `find_candidates`, `get_nodes_by_type`, `get_tags_by_labels`, `update_metadata`) catch
+  exceptions and return
   `{:error, StorageError.t()}`. `commit_ingestion` returns `IngestionError` for a
   durable source conflict instead. `apply_changeset`, `commit_ingestion`, and
   `update_metadata` return `AccessError` for immutable audience violations.
   Callbacks that only define `{:ok, ...}` returns (`get_node`, `get_linked_nodes`,
-  `get_metadata`, `delete_metadata`) let exceptions
+  `get_nearest_nodes`, `get_metadata`, `delete_metadata`) let exceptions
   propagate, as the caller is expected to handle crashes via supervision.
   """
 
@@ -190,6 +191,8 @@ defmodule MnemosyneEcto.Backend do
   end
 
   @impl true
+  def delete_nodes([], state), do: {:ok, state}
+
   def delete_nodes(node_ids, state) when is_list(node_ids) do
     metadata = %{
       tenant_id: state.tenant_id,
@@ -314,6 +317,27 @@ defmodule MnemosyneEcto.Backend do
   end
 
   @impl true
+  def get_nearest_nodes([], _node_types, _vectors, _limit, state), do: {:ok, [], state}
+
+  def get_nearest_nodes(ids, node_types, vectors, limit, state) do
+    query =
+      state
+      |> NodeQueries.scoped()
+      |> NodeQueries.by_ids(Enum.uniq(ids))
+      |> NodeQueries.by_types(node_types)
+      |> where([n], not is_nil(n.embedding))
+      |> limit(^limit)
+
+    nodes =
+      vectors
+      |> Enum.flat_map(&(query |> state.adapter.order_by_distance(&1) |> state.repo.all()))
+      |> Enum.uniq_by(& &1.id)
+      |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
+
+    {:ok, nodes, state}
+  end
+
+  @impl true
   def get_nodes_by_type(node_types, state) do
     metadata = %{
       tenant_id: state.tenant_id,
@@ -335,6 +359,29 @@ defmodule MnemosyneEcto.Backend do
         e ->
           Logger.error("get_nodes_by_type failed: #{Exception.message(e)}")
           {{:error, storage_error(:get_nodes_by_type, e)}, %{}}
+      end
+    end)
+  end
+
+  @impl true
+  def get_tags_by_labels(labels, state) do
+    metadata = %{tenant_id: state.tenant_id, repo_id: state.repo_id, label_count: length(labels)}
+
+    Telemetry.span(:get_tags_by_labels, metadata, fn ->
+      try do
+        tags =
+          state
+          |> NodeQueries.scoped()
+          |> NodeQueries.by_types([:tag])
+          |> state.adapter.where_tag_labels(labels)
+          |> state.repo.all()
+          |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
+
+        {{:ok, tags, state}, %{tag_count: length(tags)}}
+      rescue
+        e ->
+          Logger.error("get_tags_by_labels failed: #{Exception.message(e)}")
+          {{:error, storage_error(:get_tags_by_labels, e)}, %{}}
       end
     end)
   end
@@ -533,18 +580,30 @@ defmodule MnemosyneEcto.Backend do
     end)
   end
 
-  # Removes references to deleted node IDs from every remaining node's links.
+  # Removes references to deleted node IDs from the links of their neighbours.
   #
-  # Implemented in pure Elixir (rather than an engine-specific JSON SQL query) so
-  # it works identically on PostgreSQL and SQLite.
+  # `apply_links/2` writes every link in both directions, so the neighbours are
+  # the IDs in the deleted nodes' own links. Implemented in pure Elixir (rather
+  # than an engine-specific JSON SQL query) so it works identically on
+  # PostgreSQL and SQLite.
   defp clean_stale_links(deleted_ids, state) do
     deleted_set = MapSet.new(deleted_ids)
     source = NodeQueries.source(state)
 
+    neighbour_ids =
+      state
+      |> NodeQueries.scoped()
+      |> NodeQueries.by_ids(deleted_ids)
+      |> select([n], n.links)
+      |> state.repo.all()
+      |> Enum.flat_map(fn links -> Enum.flat_map(links, fn {_type, ids} -> ids end) end)
+      |> Enum.uniq()
+      |> Enum.reject(&MapSet.member?(deleted_set, &1))
+
     rows =
       state
       |> NodeQueries.scoped()
-      |> where([n], n.id not in ^deleted_ids)
+      |> NodeQueries.by_ids(neighbour_ids)
       |> select([n], {n.id, n.links})
       |> state.repo.all()
 

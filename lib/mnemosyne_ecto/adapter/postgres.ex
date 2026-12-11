@@ -47,6 +47,25 @@ if Code.ensure_loaded?(Pgvector) do
     end
 
     @impl true
+    def order_by_distance(query, embedding) do
+      vec = Pgvector.new(embedding)
+      from n in query, order_by: cosine_distance(n.embedding, ^vec)
+    end
+
+    @impl true
+    def where_tag_labels(query, labels) do
+      from n in query,
+        where:
+          fragment(
+            "(? ->> 'label') = ANY(?) OR (? -> 'aliases') \\?| ?",
+            n.data,
+            type(^labels, {:array, :string}),
+            n.data,
+            type(^labels, {:array, :string})
+          )
+    end
+
+    @impl true
     def setup(_opts) do
       execute "CREATE EXTENSION IF NOT EXISTS vector"
     end
