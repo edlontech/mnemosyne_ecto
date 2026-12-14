@@ -44,6 +44,17 @@ defmodule MnemosyneEcto.Backend do
   Callbacks that only define `{:ok, ...}` returns (`get_node`, `get_linked_nodes`,
   `get_nearest_nodes`, `get_metadata`, `delete_metadata`) let exceptions
   propagate, as the caller is expected to handle crashes via supervision.
+
+  ## V3 storage
+
+  Graph adjacency is served from the V3 edges table; public reads batch-hydrate
+  `links` and never read the legacy JSON column. Every graph read and write
+  first requires `MnemosyneEcto.Backfill.ready?/1`, failing closed with
+  `StorageError` reason `:backfill_incomplete` (raised by the `{:ok, ...}`-only
+  reads). The first write to an empty scope records it as ready in the same
+  transaction. Node IDs stored in another tenant or repo are never overwritten
+  or deleted; such writes return reason `{:cross_scope, ids}`. Metadata and
+  ingestion-record callbacks are not gated.
   """
 
   @behaviour Mnemosyne.GraphBackend
@@ -55,12 +66,14 @@ defmodule MnemosyneEcto.Backend do
   alias Mnemosyne.Errors.Framework.StorageError
   alias Mnemosyne.Errors.Invalid.AccessError
   alias Mnemosyne.Errors.Invalid.IngestionError
-  alias Mnemosyne.Graph.Edge
   alias Mnemosyne.Graph.Node, as: NodeProtocol
   alias Mnemosyne.Graph.Similarity
   alias Mnemosyne.NodeMetadata
   alias MnemosyneEcto.Adapter
+  alias MnemosyneEcto.Backfill
+  alias MnemosyneEcto.Edges
   alias MnemosyneEcto.IngestionSerializer
+  alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.NodeSerializer
   alias MnemosyneEcto.Queries.IngestionQueries
   alias MnemosyneEcto.Queries.MetadataQueries
@@ -179,7 +192,11 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:apply_changeset, metadata, fn ->
       result =
-        state.repo.transaction(fn -> persist_changeset(changeset, state) end)
+        Work.transaction(state, fn ->
+          activate!(state)
+          persist_changeset(changeset, state)
+          {:ok, state}
+        end)
         |> case do
           {:ok, _} -> {:ok, state}
           {:error, %AccessError{} = error} -> {:error, error}
@@ -202,10 +219,10 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:delete_nodes, metadata, fn ->
       result =
-        state.repo.transaction(fn ->
-          clean_stale_links(node_ids, state)
+        Work.transaction(state, fn ->
+          activate!(state)
           delete_metadata_for_ids(node_ids, state)
-          delete_nodes_by_ids(node_ids, state)
+          {:ok, delete_nodes_by_ids(node_ids, state)}
         end)
         |> case do
           {:ok, _} -> {:ok, state}
@@ -228,6 +245,8 @@ defmodule MnemosyneEcto.Backend do
       vf_module = Map.get(vf_config, :module, Mnemosyne.ValueFunction.Default)
 
       try do
+        ready!(:find_candidates, state)
+
         rows_by_type =
           Enum.map(node_types, fn type ->
             params = get_in(vf_config, [:params, type]) || %{}
@@ -275,7 +294,8 @@ defmodule MnemosyneEcto.Backend do
         deduped =
           Enum.uniq_by(candidates, fn {node, _score} -> NodeProtocol.id(node) end)
 
-        result = {:ok, deduped, state}
+        nodes = hydrate!(Enum.map(deduped, &elem(&1, 0)), state)
+        result = {:ok, Enum.zip(nodes, Enum.map(deduped, &elem(&1, 1))), state}
         {result, %{candidate_count: length(deduped)}}
       rescue
         e ->
@@ -290,36 +310,27 @@ defmodule MnemosyneEcto.Backend do
     metadata = %{tenant_id: state.tenant_id, repo_id: state.repo_id, node_id: id}
 
     Telemetry.span(:get_node, metadata, fn ->
-      row =
-        state
-        |> NodeQueries.base()
-        |> NodeQueries.by_ids([id])
-        |> state.repo.one()
-
-      node = if row, do: NodeSerializer.from_row(row, state.adapter)
-      {{:ok, node, state}, %{}}
+      ready!(:get_node, state)
+      nodes = state |> NodeQueries.scoped() |> NodeQueries.by_ids([id]) |> load!(state)
+      {{:ok, List.first(nodes), state}, %{}}
     end)
   end
 
   @impl true
   def get_linked_nodes(node_ids, _edge_type, state) do
-    unique_ids = Enum.uniq(node_ids)
+    ready!(:get_linked_nodes, state)
 
-    nodes =
-      state
-      |> NodeQueries.base()
-      |> NodeQueries.by_ids(unique_ids)
-      |> state.repo.all()
-      |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
-      |> Enum.uniq_by(&NodeProtocol.id/1)
-
-    {:ok, nodes, state}
+    {:ok,
+     state |> NodeQueries.scoped() |> NodeQueries.by_ids(Enum.uniq(node_ids)) |> load!(state),
+     state}
   end
 
   @impl true
   def get_nearest_nodes([], _node_types, _vectors, _limit, state), do: {:ok, [], state}
 
   def get_nearest_nodes(ids, node_types, vectors, limit, state) do
+    ready!(:get_nearest_nodes, state)
+
     query =
       state
       |> NodeQueries.scoped()
@@ -334,7 +345,7 @@ defmodule MnemosyneEcto.Backend do
       |> Enum.uniq_by(& &1.id)
       |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
 
-    {:ok, nodes, state}
+    {:ok, hydrate!(nodes, state), state}
   end
 
   @impl true
@@ -347,13 +358,8 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:get_nodes_by_type, metadata, fn ->
       try do
-        nodes =
-          state
-          |> NodeQueries.scoped()
-          |> NodeQueries.by_types(node_types)
-          |> state.repo.all()
-          |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
-
+        ready!(:get_nodes_by_type, state)
+        nodes = state |> NodeQueries.scoped() |> NodeQueries.by_types(node_types) |> load!(state)
         {{:ok, nodes, state}, %{}}
       rescue
         e ->
@@ -369,13 +375,14 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:get_tags_by_labels, metadata, fn ->
       try do
+        ready!(:get_tags_by_labels, state)
+
         tags =
           state
           |> NodeQueries.scoped()
           |> NodeQueries.by_types([:tag])
           |> state.adapter.where_tag_labels(labels)
-          |> state.repo.all()
-          |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
+          |> load!(state)
 
         {{:ok, tags, state}, %{tag_count: length(tags)}}
       rescue
@@ -433,28 +440,21 @@ defmodule MnemosyneEcto.Backend do
   end
 
   defp commit_ingestion_with_retry(record, changeset, state) do
-    attempt = fn ->
-      state.repo.transaction(fn -> commit_ingestion_transaction(record, changeset, state) end)
-    end
-
-    try do
-      attempt.()
-    catch
-      :error, %{__struct__: Exqlite.Error, message: "Database busy"} -> attempt.()
-    end
+    Work.transaction(state, fn -> commit_ingestion_transaction(record, changeset, state) end)
   end
 
   defp commit_ingestion_transaction(record, changeset, state) do
+    activate!(state)
     row = IngestionSerializer.to_row(record, state.tenant_id, state.repo_id)
 
     case insert_ingestion(row, state) do
       1 ->
         persist_changeset(changeset, state)
         stored = fetch_ingestion!(record.source_id, state)
-        {:inserted, stored.receipt}
+        {:ok, {:inserted, stored.receipt}}
 
       0 ->
-        resolve_existing_ingestion(record, state)
+        {:ok, resolve_existing_ingestion(record, state)}
 
       count ->
         state.repo.rollback(storage_error(:commit_ingestion, {:unexpected_insert_count, count}))
@@ -512,11 +512,49 @@ defmodule MnemosyneEcto.Backend do
       stored.payload_digest == supplied.payload_digest
   end
 
+  # Readiness is rechecked inside the write transaction; an empty scope without
+  # a checkpoint is activated with it, and an existing row is never overwritten.
+  defp activate!(state) do
+    unless Backfill.ready?(state),
+      do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
+
+    source = "#{state.prefix}maintenance_backfill"
+    row = %{tenant_id: state.tenant_id, repo_id: state.repo_id, phase: "done"}
+
+    with {1, _} <- state.repo.insert_all(source, [row], on_conflict: :nothing) do
+      from(p in source,
+        where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id,
+        update: [set: [ready: type(^true, :boolean)]]
+      )
+      |> state.repo.update_all([])
+    end
+  end
+
+  defp ready!(operation, state) do
+    Backfill.ready?(state) || raise storage_error(operation, :backfill_incomplete)
+  end
+
+  defp load!(query, state) do
+    query
+    |> state.repo.all()
+    |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
+    |> hydrate!(state)
+  end
+
+  defp hydrate!(nodes, state) do
+    Edges.hydrate(nodes, state) |> hydrated_nodes()
+  end
+
+  defp hydrated_nodes({:ok, nodes, _}), do: nodes
+  defp hydrated_nodes({:error, reason}), do: raise(storage_error(:hydrate, reason))
+
   defp persist_changeset(changeset, state) do
     insert_nodes(changeset.additions, state)
-    apply_links(changeset.links, state)
+
+    with {:error, reason} <- Edges.apply_changeset(changeset, state),
+         do: state.repo.rollback(reason)
+
     upsert_metadata(changeset.metadata, state)
-    :ok
   end
 
   defp insert_nodes([], _state), do: :ok
@@ -525,118 +563,61 @@ defmodule MnemosyneEcto.Backend do
     rows =
       Enum.map(
         additions,
-        &NodeSerializer.to_row(&1, state.tenant_id, state.repo_id, state.adapter)
+        &NodeSerializer.to_storage_row(&1, state.tenant_id, state.repo_id, state.adapter)
       )
 
     source = NodeQueries.source(state)
 
-    state.repo.insert_all(source, rows,
-      on_conflict: {:replace, [:type, :data, :embedding, :links]},
-      conflict_target: [:id]
-    )
+    on_conflict =
+      from n in source,
+        where:
+          n.tenant_id == fragment("EXCLUDED.tenant_id") and
+            n.repo_id == fragment("EXCLUDED.repo_id"),
+        update: [
+          set: [
+            type: fragment("EXCLUDED.type"),
+            data: fragment("EXCLUDED.data"),
+            embedding: fragment("EXCLUDED.embedding")
+          ]
+        ]
+
+    {count, _} =
+      state.repo.insert_all(source, rows, on_conflict: on_conflict, conflict_target: [:id])
+
+    if count != length(rows) do
+      ids = Enum.map(rows, & &1.id)
+
+      foreign =
+        from(n in source,
+          where: n.id in ^ids,
+          where: n.tenant_id != ^state.tenant_id or n.repo_id != ^state.repo_id,
+          select: n.id,
+          order_by: n.id
+        )
+        |> state.repo.all()
+
+      state.repo.rollback({:cross_scope, foreign})
+    end
   end
 
-  defp apply_links([], _state), do: :ok
-
-  defp apply_links(links, state) do
-    link_map = build_link_map(links)
-    affected_ids = Map.keys(link_map)
-
-    current_links_by_id =
-      state
-      |> NodeQueries.base()
-      |> NodeQueries.by_ids(affected_ids)
-      |> select([n], {n.id, n.links})
-      |> state.repo.all()
-      |> Map.new()
-
-    source = NodeQueries.source(state)
-
-    Enum.each(link_map, fn {node_id, new_links} ->
-      current = Map.get(current_links_by_id, node_id, Edge.empty_links())
-      merged = merge_links(current, new_links)
-
-      from(n in source, where: n.id == ^node_id and n.tenant_id == ^state.tenant_id)
-      |> state.repo.update_all(set: [links: merged])
-    end)
-  end
-
-  defp build_link_map(links) do
-    Enum.reduce(links, %{}, fn {id_a, id_b, edge_type}, acc ->
-      acc
-      |> Map.update(id_a, %{edge_type => MapSet.new([id_b])}, fn existing ->
-        Map.update(existing, edge_type, MapSet.new([id_b]), &MapSet.put(&1, id_b))
-      end)
-      |> Map.update(id_b, %{edge_type => MapSet.new([id_a])}, fn existing ->
-        Map.update(existing, edge_type, MapSet.new([id_a]), &MapSet.put(&1, id_a))
-      end)
-    end)
-  end
-
-  defp merge_links(current_links, new_links) do
-    Enum.reduce(new_links, current_links, fn {edge_type, id_set}, acc ->
-      existing = Map.get(acc, edge_type, MapSet.new())
-      Map.put(acc, edge_type, MapSet.union(existing, id_set))
-    end)
-  end
-
-  # Removes references to deleted node IDs from the links of their neighbours.
-  #
-  # `apply_links/2` writes every link in both directions, so the neighbours are
-  # the IDs in the deleted nodes' own links. Implemented in pure Elixir (rather
-  # than an engine-specific JSON SQL query) so it works identically on
-  # PostgreSQL and SQLite.
-  defp clean_stale_links(deleted_ids, state) do
-    deleted_set = MapSet.new(deleted_ids)
-    source = NodeQueries.source(state)
-
-    neighbour_ids =
-      state
-      |> NodeQueries.scoped()
-      |> NodeQueries.by_ids(deleted_ids)
-      |> select([n], n.links)
-      |> state.repo.all()
-      |> Enum.flat_map(fn links -> Enum.flat_map(links, fn {_type, ids} -> ids end) end)
-      |> Enum.uniq()
-      |> Enum.reject(&MapSet.member?(deleted_set, &1))
-
-    rows =
-      state
-      |> NodeQueries.scoped()
-      |> NodeQueries.by_ids(neighbour_ids)
-      |> select([n], {n.id, n.links})
-      |> state.repo.all()
-
-    rows
-    |> Enum.filter(fn {_node_id, links} -> references_any?(links, deleted_set) end)
-    |> Enum.each(fn {node_id, links} ->
-      cleaned = clean_links(links, deleted_set)
-
-      from(n in source, where: n.id == ^node_id and n.tenant_id == ^state.tenant_id)
-      |> state.repo.update_all(set: [links: cleaned])
-    end)
-  end
-
-  defp clean_links(links, deleted_set) do
-    Map.new(links, fn {edge_type, id_set} ->
-      {edge_type, MapSet.difference(id_set, deleted_set)}
-    end)
-  end
-
-  defp references_any?(links, deleted_set) do
-    Enum.any?(links, fn {_edge_type, id_set} -> not MapSet.disjoint?(id_set, deleted_set) end)
-  end
-
+  # Metadata is tenant-scoped, so skip IDs whose node lives in another repo.
   defp delete_metadata_for_ids(node_ids, state) do
+    foreign =
+      from n in NodeQueries.base(state),
+        where: n.id in ^node_ids and n.repo_id != ^state.repo_id,
+        select: n.id
+
     state
     |> MetadataQueries.base()
     |> MetadataQueries.by_node_ids(node_ids)
+    |> where([m], m.node_id not in subquery(foreign))
     |> state.repo.delete_all()
   end
 
+  # Edges cascade from their scoped endpoint rows.
   defp delete_nodes_by_ids(node_ids, state) do
     state
-    |> NodeQueries.base()
+    |> NodeQueries.scoped()
     |> NodeQueries.by_ids(node_ids)
     |> state.repo.delete_all()
   end
@@ -734,6 +715,8 @@ defmodule MnemosyneEcto.Backend do
   # Decodes terms this module wrote via encode_term/1; `:safe` blocks atom creation.
   # sobelow_skip ["Misc.BinToTerm"]
   defp decode_term(value), do: :erlang.binary_to_term(value, [:safe])
+
+  defp storage_error(_operation, %StorageError{} = error), do: error
 
   defp storage_error(operation, reason) do
     %StorageError{operation: operation, reason: reason}

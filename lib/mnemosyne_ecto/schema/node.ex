@@ -3,7 +3,9 @@ defmodule MnemosyneEcto.Schema.Node do
   Shared definition for the polymorphic `mnemosyne_nodes` table schema.
 
   All node types (semantic, episodic, procedural, etc.) live in a single table
-  with JSON `data`/`links` fields and a vector `embedding` column. The embedding
+  with a JSON `data` field and a vector `embedding` column. Adjacency lives in the
+  V3 edges table; the legacy `links` column is kept for pre-cutover recovery and
+  is not loaded by queries. The embedding
   column type is the only thing that differs between database engines, so the
   concrete schema modules (`MnemosyneEcto.Schema.Node.Postgres` and
   `MnemosyneEcto.Schema.Node.SQLite`) inject it via `use`.
@@ -28,8 +30,10 @@ defmodule MnemosyneEcto.Schema.Node do
         field :type, :string
         field :data, :map, default: %{}
         field :embedding, unquote(embedding_type)
-        field :links, MnemosyneEcto.Ecto.Links, default: %{}
+        field :links, MnemosyneEcto.Ecto.Links, default: %{}, load_in_query: false
         field :created_at, :utc_datetime_usec
+        field :revision, :integer, default: 0
+        field :negative_digest, :binary
       end
     end
   end

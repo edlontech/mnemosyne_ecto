@@ -57,6 +57,11 @@ defmodule MnemosyneEcto.NodeSerializer do
     }
   end
 
+  @doc "Like `to_row/4`, with the empty legacy links V3 rows store; edges hold adjacency."
+  @spec to_storage_row(struct(), String.t(), String.t(), module()) :: map()
+  def to_storage_row(node, tenant_id, repo_id, adapter),
+    do: %{to_row(node, tenant_id, repo_id, adapter) | links: %{}}
+
   @doc "Converts a DB row back into its corresponding Mnemosyne node struct."
   @spec from_row(map(), module()) :: struct()
   def from_row(%{type: type_str} = row, adapter) do

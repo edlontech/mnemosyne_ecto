@@ -85,24 +85,17 @@ defmodule MnemosyneEcto.Edges do
   @spec hydrate([struct()], map()) :: {:ok, [struct()], map()} | {:error, term()}
   def hydrate(nodes, state) do
     ids = nodes |> Enum.map(&NodeProtocol.id/1) |> Enum.uniq()
-    requested = MapSet.new(ids)
 
     adjacency =
       ids
       |> Enum.chunk_every(@batch)
-      |> Enum.flat_map(fn chunk ->
-        from(e in scoped(state),
-          where: e.node_a in ^chunk or e.node_b in ^chunk,
-          select: {e.node_a, e.node_b, e.type}
-        )
-        |> state.repo.all()
-      end)
-      |> Enum.reduce(%{}, fn {a, b, type}, acc ->
-        type = Map.fetch!(@types, type)
+      |> Enum.flat_map(&state.repo.all(neighbors(&1, state)))
+      |> Enum.reduce(%{}, fn edge, acc ->
+        type = Map.fetch!(@types, edge.type)
 
         acc
-        |> put_neighbor(a, b, type, requested)
-        |> put_neighbor(b, a, type, requested)
+        |> Map.put_new_lazy(edge.id, &Edge.empty_links/0)
+        |> update_in([edge.id, type], &MapSet.put(&1, edge.other))
       end)
 
     hydrated =
@@ -144,22 +137,11 @@ defmodule MnemosyneEcto.Edges do
   defp transfer_query(loser, survivor, state) do
     collation = byte_order(state.adapter)
 
-    adjacency =
-      from e in scoped(state),
-        where: e.node_a == ^loser or e.node_b == ^loser,
-        select: %{
-          tenant_id: e.tenant_id,
-          repo_id: e.repo_id,
-          type: e.type,
-          other:
-            fragment("CASE WHEN ? = ? THEN ? ELSE ? END", e.node_a, ^loser, e.node_b, e.node_a)
-        }
-
-    from o in subquery(adjacency),
+    from o in subquery(neighbors([loser], state)),
       where: o.other != ^survivor,
       select: %{
-        tenant_id: o.tenant_id,
-        repo_id: o.repo_id,
+        tenant_id: ^state.tenant_id,
+        repo_id: ^state.repo_id,
         type: o.type,
         node_a:
           fragment(
@@ -234,14 +216,17 @@ defmodule MnemosyneEcto.Edges do
   defp canonical({a, b, type}) when a < b, do: {a, b, type}
   defp canonical({a, b, type}), do: {b, a, type}
 
-  defp put_neighbor(adjacency, id, neighbor, type, requested) do
-    if MapSet.member?(requested, id) do
-      adjacency
-      |> Map.put_new_lazy(id, &Edge.empty_links/0)
-      |> update_in([id, type], &MapSet.put(&1, neighbor))
-    else
-      adjacency
-    end
+  # One probe per endpoint index. An OR here scans unrelated edges in the scope.
+  defp neighbors(ids, state) do
+    reverse =
+      from e in scoped(state),
+        where: e.node_b in ^ids,
+        select: %{id: e.node_b, type: e.type, other: e.node_a}
+
+    from e in scoped(state),
+      where: e.node_a in ^ids,
+      select: %{id: e.node_a, type: e.type, other: e.node_b},
+      union_all: ^reverse
   end
 
   defp delete_incident(ids, state) do
