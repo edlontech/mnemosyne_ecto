@@ -50,6 +50,7 @@ defmodule MnemosyneEcto.MixProject do
       {:excoveralls, "~> 0.18", only: [:dev, :test]},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:assert_eventually, "~> 1.0", only: :test},
+      {:ex_cedar, "~> 0.1", only: :test},
       {:mimic, "~> 2.0", only: :test},
       {:mix_audit, ">= 0.0.0", only: [:dev, :test], runtime: false},
       {:mnemosyne, "~> 0.11"},

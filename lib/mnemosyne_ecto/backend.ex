@@ -3,8 +3,9 @@ defmodule MnemosyneEcto.Backend do
   Database-agnostic Ecto implementation of `Mnemosyne.GraphBackend`.
 
   Persists knowledge graph nodes in a single polymorphic `nodes` table with JSON
-  `data`, vector embeddings, and JSON link maps. Metadata and durable ingestion
-  receipts are stored in separate tables.
+  `data` and vector embeddings. Typed edges, metadata and durable ingestion
+  receipts are stored in separate tables. `Mnemosyne.Maintenance` runs in the
+  caller, outside the store, and releases connections before model calls.
 
   `get_ingestion/2` returns the scoped durable record or `nil` without changing
   backend state. `delete_ingestion/2` removes only the scoped source record, leaving
@@ -58,6 +59,7 @@ defmodule MnemosyneEcto.Backend do
   """
 
   @behaviour Mnemosyne.GraphBackend
+  @behaviour Mnemosyne.MaintenanceBackend
 
   import Ecto.Query
 
@@ -76,6 +78,9 @@ defmodule MnemosyneEcto.Backend do
   alias MnemosyneEcto.Edges
   alias MnemosyneEcto.IngestionSerializer
   alias MnemosyneEcto.Maintenance.Invalidation
+  alias MnemosyneEcto.Maintenance.Merge
+  alias MnemosyneEcto.Maintenance.TagCandidates
+  alias MnemosyneEcto.Maintenance.VectorCandidates
   alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.NodeSerializer
   alias MnemosyneEcto.Queries.IngestionQueries
@@ -100,6 +105,93 @@ defmodule MnemosyneEcto.Backend do
          prefix: Keyword.get(opts, :prefix, "mnemosyne_")
        }}
     end
+  end
+
+  @impl true
+  def maintenance_execution, do: :caller
+
+  @impl true
+  def pending(state), do: maintenance(:pending, state, fn -> Work.pending(state) end)
+
+  @impl true
+  def work_available?(op, state),
+    do: maintenance(:work_available?, state, fn -> Work.work_available?(op, state) end)
+
+  @impl true
+  def claim_work(op, limit, state),
+    do: maintenance(:claim_work, state, fn -> Work.claim_work(op, limit, state) end)
+
+  @impl true
+  def candidates(item, opts, state) do
+    maintenance(:candidates, state, fn ->
+      module = if item.operation == :tags, do: TagCandidates, else: VectorCandidates
+
+      result =
+        Work.transaction(state, fn ->
+          with {:ok, _} <- Work.validate(item, state),
+               {:ok, evidence, _} <- module.candidates(item, opts, state) do
+            {:ok, evidence}
+          end
+        end)
+
+      with {:ok, evidence} <- result, do: {:ok, evidence, state}
+    end)
+  end
+
+  @impl true
+  def complete_work(item, state),
+    do: maintenance(:complete_work, state, fn -> Work.complete_work(item, state) end)
+
+  @impl true
+  def release_work(item, state),
+    do: maintenance(:release_work, state, fn -> Work.release_work(item, state) end)
+
+  @impl true
+  def commit_merge(item, decision, state),
+    do: maintenance(:commit_merge, state, fn -> Merge.commit_merge(item, decision, state) end)
+
+  @impl true
+  def record_access(ids, at, state) do
+    maintenance(:record_access, state, fn ->
+      nodes = from n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id
+      at = DateTime.from_unix!(DateTime.to_unix(at, :microsecond), :microsecond)
+
+      query =
+        from m in MetadataQueries.base(state),
+          where: m.node_id in subquery(nodes),
+          update: [
+            inc: [access_count: 1],
+            set: [
+              last_accessed_at:
+                fragment(
+                  "CASE WHEN ? > ? THEN ? ELSE ? END",
+                  m.last_accessed_at,
+                  type(^at, :utc_datetime_usec),
+                  m.last_accessed_at,
+                  type(^at, :utc_datetime_usec)
+                )
+            ]
+          ]
+
+      # Take the scope lock before touching metadata, just like merges and exact reuse.
+      graph_transaction(state, fn ->
+        state.repo.update_all(query, [])
+        {:ok, state}
+      end)
+    end)
+  end
+
+  defp maintenance(operation, state, fun) do
+    ready!(operation, state)
+
+    case fun.() do
+      {:error, :stale} = stale -> stale
+      {:error, reason} -> {:error, storage_error(operation, reason)}
+      result -> result
+    end
+  rescue
+    error in [StorageError, DBConnection.ConnectionError, Postgrex.Error, Exqlite.Error] ->
+      {:error, storage_error(operation, error)}
   end
 
   @impl true
