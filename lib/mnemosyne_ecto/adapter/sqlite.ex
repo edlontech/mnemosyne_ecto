@@ -62,6 +62,19 @@ if Code.ensure_loaded?(Ecto.Adapters.SQLite3) do
           fragment("vec_distance_cosine(?, vec_f32(?))", n.embedding, type(^blob, :binary))
     end
 
+    # sqlite-vec neither clamps nor handles a zero vector, whose NaN SQLite turns into NULL.
+    @impl true
+    def cosine_similarity do
+      dynamic(
+        [subject: s, candidate: c],
+        fragment(
+          "COALESCE(MAX(-1.0, MIN(1.0, 1.0 - vec_distance_cosine(?, ?))), 0.0)",
+          c.embedding,
+          s.embedding
+        )
+      )
+    end
+
     @impl true
     def where_tag_labels(query, labels) do
       labels_json = JSON.encode!(labels)

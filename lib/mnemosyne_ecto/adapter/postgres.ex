@@ -52,6 +52,15 @@ if Code.ensure_loaded?(Pgvector) do
       from n in query, order_by: cosine_distance(n.embedding, ^vec)
     end
 
+    # pgvector clamps the distance but returns NaN for a zero vector.
+    @impl true
+    def cosine_similarity do
+      dynamic(
+        [subject: s, candidate: c],
+        fragment("COALESCE(NULLIF(1 - (? <=> ?), 'NaN'), 0)", c.embedding, s.embedding)
+      )
+    end
+
     @impl true
     def where_tag_labels(query, labels) do
       from n in query,

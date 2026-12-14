@@ -39,6 +39,14 @@ defmodule MnemosyneEcto.Adapter do
   @doc "Orders `query` by ascending cosine distance between the node embedding and `embedding`."
   @callback order_by_distance(query :: Ecto.Query.t(), embedding :: [float()]) :: Ecto.Query.t()
 
+  @doc """
+  Raw cosine similarity between the embeddings of the named bindings
+  `:subject` and `:candidate`, as in `Mnemosyne.Graph.Similarity.cosine_similarity/2`:
+  within `[-1, 1]` and `0.0` when either vector is all zeros. It compares two
+  columns, so ordering by it is exact and never uses an approximate vector index.
+  """
+  @callback cosine_similarity() :: Ecto.Query.dynamic_expr()
+
   @doc "Filters `query` to tags whose `data` label or any alias equals one of `labels`."
   @callback where_tag_labels(query :: Ecto.Query.t(), labels :: [String.t()]) :: Ecto.Query.t()
 
