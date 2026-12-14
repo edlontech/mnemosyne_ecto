@@ -124,18 +124,18 @@ defmodule MnemosyneEcto.Backend do
   @impl true
   def candidates(item, opts, state) do
     maintenance(:candidates, state, fn ->
-      module = if item.operation == :tags, do: TagCandidates, else: VectorCandidates
-
-      result =
-        Work.transaction(state, fn ->
-          with {:ok, _} <- Work.validate(item, state),
-               {:ok, evidence, _} <- module.candidates(item, opts, state) do
-            {:ok, evidence}
-          end
-        end)
-
+      result = Work.transaction(state, fn -> evidence(item, opts, state) end)
       with {:ok, evidence} <- result, do: {:ok, evidence, state}
     end)
+  end
+
+  defp evidence(item, opts, state) do
+    module = if item.operation == :tags, do: TagCandidates, else: VectorCandidates
+
+    with {:ok, _} <- Work.validate(item, state),
+         {:ok, evidence, _} <- module.candidates(item, opts, state) do
+      {:ok, evidence}
+    end
   end
 
   @impl true
@@ -696,11 +696,8 @@ defmodule MnemosyneEcto.Backend do
   end
 
   defp hydrate!(nodes, state) do
-    Edges.hydrate(nodes, state) |> hydrated_nodes()
+    with {:ok, hydrated, _} <- Edges.hydrate(nodes, state), do: hydrated
   end
-
-  defp hydrated_nodes({:ok, nodes, _}), do: nodes
-  defp hydrated_nodes({:error, reason}), do: raise(storage_error(:hydrate, reason))
 
   defp resolve_tags(changeset, state) do
     tags = for %Tag{} = tag <- changeset.additions, do: tag

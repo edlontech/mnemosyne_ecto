@@ -50,20 +50,22 @@ defmodule MnemosyneEcto.TagKeys do
 
     transaction(state, fn ->
       with {:ok, audiences} <- audience_keys(ids, state) do
-        rows =
-          for tag <- tags,
-              {kind, value} <- LexicalKeys.entries(tag.label, Map.get(tag, :aliases)),
-              do: row(state, audiences[tag.id], Atom.to_string(kind), value, tag.id)
-
-        exact = for row <- rows, row.kind in @exact, do: {row.audience_key, row.value}
-        held = owned(ids, state)
-
-        each_chunk(ids, &delete_discovery(&1, state))
-
-        insert(rows, state)
-        elect(held ++ exact, state)
+        replace_keys(ids, tags, audiences, state)
       end
     end)
+  end
+
+  defp replace_keys(ids, tags, audiences, state) do
+    rows =
+      for tag <- tags,
+          {kind, value} <- LexicalKeys.entries(tag.label, Map.get(tag, :aliases)),
+          do: row(state, audiences[tag.id], Atom.to_string(kind), value, tag.id)
+
+    exact = for row <- rows, row.kind in @exact, do: {row.audience_key, row.value}
+    held = owned(ids, state)
+    each_chunk(ids, &delete_discovery(&1, state))
+    insert(rows, state)
+    elect(held ++ exact, state)
   end
 
   @doc """

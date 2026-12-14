@@ -185,7 +185,7 @@ defmodule MnemosyneEcto.Migrations.V3 do
       integer: "bigint",
       binary: "bytea",
       timestamp: "timestamptz",
-      byte_order: ~s( COLLATE "C")
+      byte_order: ~S( COLLATE "C")
     }
 
   defp sql_types(Ecto.Adapters.SQLite3),
