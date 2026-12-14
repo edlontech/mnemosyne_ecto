@@ -1,5 +1,5 @@
 defmodule MnemosyneEcto.Migrations do
-  @current_version 2
+  @current_version 3
 
   @moduledoc """
   Database-agnostic migrations for MnemosyneEcto tables and indexes.
@@ -56,7 +56,8 @@ defmodule MnemosyneEcto.Migrations do
 
   @version_modules %{
     1 => MnemosyneEcto.Migrations.V1,
-    2 => MnemosyneEcto.Migrations.V2
+    2 => MnemosyneEcto.Migrations.V2,
+    3 => MnemosyneEcto.Migrations.V3
   }
 
   @doc "Returns the current migration version."
@@ -67,7 +68,9 @@ defmodule MnemosyneEcto.Migrations do
   Runs the `up` migration for the given version.
 
   Executes all migration versions from the currently migrated version
-  up to the target version sequentially.
+  up to the target version sequentially. A target at or below the migrated
+  version is a no-op, so an older upgrade migration never lowers the recorded
+  version of an install created at a newer version.
   """
   @spec up(keyword()) :: :ok
   def up(opts \\ []) do
@@ -77,12 +80,16 @@ defmodule MnemosyneEcto.Migrations do
 
     initial = adapter.migrated_version(repo(), prefix)
 
-    Enum.each((initial + 1)..version//1, fn vsn ->
-      module = Map.fetch!(@version_modules, vsn)
-      module.up(opts)
-    end)
+    if version > initial do
+      Enum.each((initial + 1)..version//1, fn vsn ->
+        module = Map.fetch!(@version_modules, vsn)
+        module.up(opts)
+      end)
 
-    adapter.set_version(prefix, version)
+      adapter.set_version(prefix, version)
+    end
+
+    :ok
   end
 
   @doc """
