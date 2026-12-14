@@ -41,13 +41,7 @@ defmodule MnemosyneEcto.Edges do
   def apply_changeset(%Changeset{additions: additions, links: links, metadata: metadata}, state) do
     replaced = Enum.map(additions, &NodeProtocol.id/1)
 
-    pairs =
-      additions
-      |> Enum.flat_map(&snapshot_links/1)
-      |> Enum.concat(links)
-      |> Enum.reject(fn {a, b, _type} -> a == b end)
-      |> Enum.map(&canonical/1)
-      |> Enum.uniq()
+    pairs = canonical_pairs(additions, links)
 
     endpoints = Enum.uniq(replaced ++ Enum.flat_map(pairs, fn {a, b, _type} -> [a, b] end))
 
@@ -74,6 +68,65 @@ defmodule MnemosyneEcto.Edges do
         |> Enum.each(&state.repo.insert_all(source(state), &1, on_conflict: :nothing))
       end)
     end
+  end
+
+  @doc false
+  @spec changed_roots(Changeset.t(), map()) :: [String.t()]
+  def changed_roots(%Changeset{additions: additions, links: links}, state) do
+    replaced = Enum.map(additions, &NodeProtocol.id/1)
+    pairs = canonical_pairs(additions, links)
+    ids = Enum.uniq(for {a, b, _} <- pairs, id <- [a, b], do: id) -- replaced
+
+    existing =
+      from(n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id) |> state.repo.all()
+
+    present = MapSet.new(replaced ++ existing)
+
+    proposed =
+      for {a, b, type} <- pairs,
+          MapSet.member?(present, a),
+          MapSet.member?(present, b),
+          do: %{node_a: a, node_b: b, type: Atom.to_string(type)}
+
+    added = proposed |> Enum.chunk_every(@batch) |> Enum.flat_map(&missing_pairs(&1, state))
+    endpoints = for {a, b} <- added, id <- [a, b], do: id
+
+    # With all proposed pairs present, only a larger stored degree means an edge was removed.
+    degree = Enum.frequencies(for row <- proposed, id <- [row.node_a, row.node_b], do: id)
+
+    removed =
+      for chunk <- Enum.chunk_every(replaced, @batch),
+          {id, count} <-
+            state.repo.all(
+              from e in subquery(neighbors(chunk, state)), group_by: e.id, select: {e.id, count()}
+            ),
+          count > Map.get(degree, id, 0),
+          do: id
+
+    Enum.uniq(endpoints ++ removed)
+  end
+
+  defp missing_pairs(rows, state) do
+    types = %{node_a: :string, node_b: :string, type: :string}
+
+    from(p in values(rows, types),
+      left_join: e in ^source(state),
+      on:
+        e.tenant_id == ^state.tenant_id and e.repo_id == ^state.repo_id and
+          e.type == p.type and e.node_a == p.node_a and e.node_b == p.node_b,
+      where: is_nil(e.node_a),
+      select: {p.node_a, p.node_b}
+    )
+    |> state.repo.all()
+  end
+
+  defp canonical_pairs(additions, links) do
+    additions
+    |> Enum.flat_map(&snapshot_links/1)
+    |> Enum.concat(links)
+    |> Enum.reject(fn {a, b, _type} -> a == b end)
+    |> Enum.map(&canonical/1)
+    |> Enum.uniq()
   end
 
   @doc """

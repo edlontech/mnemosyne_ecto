@@ -67,17 +67,21 @@ defmodule MnemosyneEcto.Backend do
   alias Mnemosyne.Errors.Invalid.AccessError
   alias Mnemosyne.Errors.Invalid.IngestionError
   alias Mnemosyne.Graph.Node, as: NodeProtocol
+  alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.Graph.Similarity
   alias Mnemosyne.NodeMetadata
+  alias Mnemosyne.Pipeline.TagDeduplicator
   alias MnemosyneEcto.Adapter
   alias MnemosyneEcto.Backfill
   alias MnemosyneEcto.Edges
   alias MnemosyneEcto.IngestionSerializer
+  alias MnemosyneEcto.Maintenance.Invalidation
   alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.NodeSerializer
   alias MnemosyneEcto.Queries.IngestionQueries
   alias MnemosyneEcto.Queries.MetadataQueries
   alias MnemosyneEcto.Queries.NodeQueries
+  alias MnemosyneEcto.TagKeys
   alias MnemosyneEcto.Telemetry
 
   @required_opts [:repo, :repo_id]
@@ -158,7 +162,9 @@ defmodule MnemosyneEcto.Backend do
     Telemetry.span(:commit_ingestion, metadata, fn ->
       result =
         try do
-          commit_ingestion_with_retry(record, changeset, state)
+          graph_transaction(state, fn ->
+            commit_ingestion_transaction(record, changeset, state)
+          end)
           |> normalize_commit_result(state)
         rescue
           exception ->
@@ -192,9 +198,9 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:apply_changeset, metadata, fn ->
       result =
-        Work.transaction(state, fn ->
-          activate!(state)
-          persist_changeset(changeset, state)
+        graph_transaction(state, fn ->
+          {resolved, _} = resolve_tags(changeset, state)
+          persist_changeset(resolved, state)
           {:ok, state}
         end)
         |> case do
@@ -219,8 +225,14 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:delete_nodes, metadata, fn ->
       result =
-        Work.transaction(state, fn ->
-          activate!(state)
+        graph_transaction(state, fn ->
+          removed =
+            state.repo.all(
+              from n in NodeQueries.scoped(state), where: n.id in ^node_ids, select: n.id
+            )
+
+          invalidate!(removed, state)
+          check!(TagKeys.reassign(removed, state), state)
           delete_metadata_for_ids(node_ids, state)
           {:ok, delete_nodes_by_ids(node_ids, state)}
         end)
@@ -399,6 +411,7 @@ defmodule MnemosyneEcto.Backend do
       state
       |> MetadataQueries.base()
       |> MetadataQueries.by_node_ids(node_ids)
+      |> where([m], m.node_id not in subquery(foreign_nodes(node_ids, state)))
       |> state.repo.all()
 
     result = Map.new(rows, fn row -> {row.node_id, row_to_node_metadata(row)} end)
@@ -409,7 +422,7 @@ defmodule MnemosyneEcto.Backend do
   def update_metadata(entries, state) when map_size(entries) == 0, do: {:ok, state}
 
   def update_metadata(entries, state) do
-    case state.repo.transaction(fn -> upsert_metadata(entries, state) end) do
+    case write_metadata(entries, state, fn -> upsert_metadata(entries, state) end) do
       {:ok, _} -> {:ok, state}
       {:error, %AccessError{} = error} -> {:error, error}
       {:error, reason} -> {:error, storage_error(:update_metadata, reason)}
@@ -420,12 +433,55 @@ defmodule MnemosyneEcto.Backend do
 
   @impl true
   def delete_metadata(node_ids, state) do
-    state
-    |> MetadataQueries.base()
-    |> MetadataQueries.by_node_ids(node_ids)
-    |> state.repo.delete_all()
+    entries = Map.new(node_ids, &{&1, nil})
 
-    {:ok, state}
+    case write_metadata(entries, state, fn -> delete_metadata_for_ids(node_ids, state) end) do
+      {:ok, _} -> {:ok, state}
+      {:error, reason} -> raise storage_error(:delete_metadata, reason)
+    end
+  end
+
+  defp write_metadata(entries, state, write) do
+    Work.transaction(state, fn ->
+      ready = lock_scope(state)
+      changed = if ready, do: audience_changes(entries, state), else: []
+      invalidate!(changed, state)
+      write.()
+      reindex(changed, state)
+      invalidate!(changed, state)
+      {:ok, state}
+    end)
+  end
+
+  defp audience_changes(entries, _state) when map_size(entries) == 0, do: []
+
+  defp audience_changes(entries, state) do
+    ids = Map.keys(entries)
+
+    from(n in NodeQueries.scoped(state),
+      left_join: m in ^MetadataQueries.source(state),
+      on: m.tenant_id == n.tenant_id and m.node_id == n.id,
+      where: n.id in ^ids,
+      select: {n.id, m.audience}
+    )
+    |> state.repo.all()
+    |> Enum.flat_map(fn {id, value} ->
+      if (decode_term(value) || :repo) != audience(entries, id), do: [id], else: []
+    end)
+  end
+
+  defp reindex([], _state), do: :ok
+
+  defp reindex(ids, state) do
+    tags =
+      from(n in NodeQueries.scoped(state),
+        where: n.type == "tag" and n.id in ^ids,
+        select: {n.id, n.data}
+      )
+      |> state.repo.all()
+      |> Enum.map(fn {id, data} -> %{id: id, label: data["label"], aliases: data["aliases"]} end)
+
+    check!(TagKeys.index(tags, state), state)
   end
 
   # -- Private helpers --
@@ -439,31 +495,45 @@ defmodule MnemosyneEcto.Backend do
     end
   end
 
-  defp commit_ingestion_with_retry(record, changeset, state) do
-    Work.transaction(state, fn -> commit_ingestion_transaction(record, changeset, state) end)
-  end
+  @doc false
+  @spec graph_transaction(map(), (-> {:ok, value} | {:error, term()})) ::
+          {:ok, value} | {:error, term()}
+        when value: var
+  def graph_transaction(state, fun) do
+    write = fn ->
+      activate!(state)
+      fun.()
+    end
 
-  defp commit_ingestion_transaction(record, changeset, state) do
-    activate!(state)
-    row = IngestionSerializer.to_row(record, state.tenant_id, state.repo_id)
+    case Work.transaction(state, write) do
+      {:error, {:owner_conflict, _}} = error ->
+        if state.repo.in_transaction?(), do: error, else: Work.transaction(state, write)
 
-    case insert_ingestion(row, state) do
-      1 ->
-        persist_changeset(changeset, state)
-        stored = fetch_ingestion!(record.source_id, state)
-        {:ok, {:inserted, stored.receipt}}
-
-      0 ->
-        {:ok, resolve_existing_ingestion(record, state)}
-
-      count ->
-        state.repo.rollback(storage_error(:commit_ingestion, {:unexpected_insert_count, count}))
+      result ->
+        result
     end
   end
 
-  defp resolve_existing_ingestion(record, state) do
-    stored = fetch_ingestion!(record.source_id, state)
+  defp commit_ingestion_transaction(record, changeset, state) do
+    case state.repo.one(IngestionQueries.for_source(state, record.source_id)) do
+      nil ->
+        {resolved, rewrites} = resolve_tags(changeset, state)
+        ids = Enum.reject(record.receipt.node_ids, &is_map_key(rewrites, &1))
+        receipt = %{record.receipt | node_ids: ids}
 
+        row =
+          IngestionSerializer.to_row(%{record | receipt: receipt}, state.tenant_id, state.repo_id)
+
+        persist_changeset(resolved, state)
+        {1, _} = state.repo.insert_all(IngestionQueries.source(state), [row])
+        {:ok, {:inserted, receipt}}
+
+      row ->
+        {:ok, resolve_existing_ingestion(record, IngestionSerializer.from_row(row), state)}
+    end
+  end
+
+  defp resolve_existing_ingestion(record, stored, state) do
     if same_payload?(stored, record) do
       {:existing, stored.receipt}
     else
@@ -485,28 +555,6 @@ defmodule MnemosyneEcto.Backend do
     {:error, storage_error(:commit_ingestion, reason)}
   end
 
-  defp insert_ingestion(row, state) do
-    {count, _rows} =
-      state.repo.insert_all(IngestionQueries.source(state), [row],
-        on_conflict: :nothing,
-        conflict_target: [:tenant_id, :repo_id, :source_id]
-      )
-
-    count
-  end
-
-  defp fetch_ingestion!(source_id, state) do
-    case state |> IngestionQueries.for_source(source_id) |> state.repo.one() do
-      nil ->
-        state.repo.rollback(
-          storage_error(:commit_ingestion, "ingestion record missing after insert arbitration")
-        )
-
-      row ->
-        IngestionSerializer.from_row(row)
-    end
-  end
-
   defp same_payload?(stored, supplied) do
     stored.fingerprint_version == supplied.fingerprint_version and
       stored.payload_digest == supplied.payload_digest
@@ -515,19 +563,33 @@ defmodule MnemosyneEcto.Backend do
   # Readiness is rechecked inside the write transaction; an empty scope without
   # a checkpoint is activated with it, and an existing row is never overwritten.
   defp activate!(state) do
-    unless Backfill.ready?(state),
-      do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
-
     source = "#{state.prefix}maintenance_backfill"
+
+    scope =
+      from p in source, where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id
+
     row = %{tenant_id: state.tenant_id, repo_id: state.repo_id, phase: "done"}
 
-    with {1, _} <- state.repo.insert_all(source, [row], on_conflict: :nothing) do
-      from(p in source,
-        where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id,
-        update: [set: [ready: type(^true, :boolean)]]
-      )
-      |> state.repo.update_all([])
+    # Serialize graph writers before reading owners. SQLite already holds the writer lock.
+    if match?({1, _}, state.repo.insert_all(source, [row], on_conflict: :nothing)) do
+      if state.repo.exists?(NodeQueries.scoped(state)),
+        do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
+
+      state.repo.update_all(update(scope, set: [ready: type(^true, :boolean)]), [])
     end
+
+    unless lock_scope(state),
+      do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
+  end
+
+  defp lock_scope(state) do
+    scope =
+      from p in "#{state.prefix}maintenance_backfill",
+        where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id,
+        select: type(p.ready, :boolean)
+
+    query = if state.adapter == Adapter.Postgres, do: lock(scope, "FOR UPDATE"), else: scope
+    state.repo.one(query)
   end
 
   defp ready!(operation, state) do
@@ -548,24 +610,123 @@ defmodule MnemosyneEcto.Backend do
   defp hydrated_nodes({:ok, nodes, _}), do: nodes
   defp hydrated_nodes({:error, reason}), do: raise(storage_error(:hydrate, reason))
 
-  defp persist_changeset(changeset, state) do
-    insert_nodes(changeset.additions, state)
-
-    with {:error, reason} <- Edges.apply_changeset(changeset, state),
-         do: state.repo.rollback(reason)
-
-    upsert_metadata(changeset.metadata, state)
+  defp resolve_tags(changeset, state) do
+    tags = for %Tag{} = tag <- changeset.additions, do: tag
+    resolve_tags(tags, changeset, state)
   end
 
-  defp insert_nodes([], _state), do: :ok
+  defp resolve_tags([], changeset, _state), do: {changeset, %{}}
 
-  defp insert_nodes(additions, state) do
+  defp resolve_tags(tags, changeset, state) do
+    ids = Enum.map(tags, & &1.id)
+
+    existing =
+      from(n in NodeQueries.source(state), where: n.id in ^ids, select: n.id)
+      |> state.repo.all()
+      |> MapSet.new()
+
+    {updates, incoming} = Enum.split_with(tags, &MapSet.member?(existing, &1.id))
+    groups = Enum.group_by(incoming, &audience(changeset.metadata, &1.id))
+
+    owners =
+      for {scope, batch} <- groups, into: %{} do
+        batch
+        |> Enum.map(& &1.label)
+        |> TagKeys.owners(scope, state)
+        |> then(fn {:ok, found, _} -> {scope, found} end)
+      end
+
+    current =
+      owners
+      |> Map.values()
+      |> Enum.flat_map(&Map.values/1)
+      |> Enum.concat(Enum.map(updates, & &1.id))
+      |> Enum.uniq()
+      |> fetch_metadata_map(state)
+
+    effective = Map.merge(current, changeset.metadata)
+
+    updates = Enum.group_by(updates, &audience(effective, &1.id))
+
+    rewrites =
+      for {scope, batch} <- groups,
+          scoped = Map.filter(owners[scope], fn {_, id} -> audience(effective, id) == scope end),
+          match <- tag_matches(batch, scoped, Map.get(updates, scope, [])),
+          into: %{},
+          do: match
+
+    {TagDeduplicator.rewrite(changeset, rewrites, current), rewrites}
+  end
+
+  # Raw updates keep their IDs. Resolve new tags against the final labels, not retired aliases.
+  defp tag_matches(tags, owners, updates) do
+    edited = MapSet.new(updates, & &1.id)
+    unchanged = Map.reject(owners, fn {_, id} -> MapSet.member?(edited, id) end)
+
+    proposed =
+      for tag <- updates,
+          label <- List.wrap(tag.aliases) ++ [tag.label],
+          into: %{},
+          do: {TagDeduplicator.normalize_label(label), tag.id}
+
+    owners = Map.merge(proposed, unchanged)
+
+    {matches, _} =
+      Enum.map_reduce(tags, owners, fn tag, known ->
+        key = TagDeduplicator.normalize_label(tag.label)
+        {{tag.id, known[key]}, Map.put_new(known, key, tag.id)}
+      end)
+
+    for {id, owner} <- matches, owner != nil and owner != id, do: {id, owner}
+  end
+
+  defp audience(metadata, id), do: get_in(metadata, [id, Access.key(:audience)]) || :repo
+
+  defp persist_changeset(changeset, state) do
     rows =
       Enum.map(
-        additions,
+        changeset.additions,
         &NodeSerializer.to_storage_row(&1, state.tenant_id, state.repo_id, state.adapter)
       )
 
+    changed_rows = changed_rows(rows, state)
+    classified = audience_changes(changeset.metadata, state)
+    edges = Edges.changed_roots(changeset, state)
+    nodes = Enum.uniq(Enum.map(changed_rows, & &1.id) ++ classified)
+    changed = Enum.uniq(nodes ++ edges)
+    invalidate!(changed, state)
+    insert_nodes(changed_rows, state)
+    check!(Edges.apply_changeset(changeset, state), state)
+    upsert_metadata(changeset.metadata, state)
+    reindex(nodes, state)
+    invalidate!(changed, state)
+  end
+
+  defp changed_rows([], _state), do: []
+
+  defp changed_rows(rows, state) do
+    ids = Enum.map(rows, & &1.id)
+
+    stored =
+      from(n in NodeQueries.scoped(state),
+        where: n.id in ^ids,
+        select: {n.id, {n.type, n.data, n.embedding}}
+      )
+      |> state.repo.all()
+      |> Map.new()
+
+    Enum.reject(rows, &({&1.type, &1.data, &1.embedding} == stored[&1.id]))
+  end
+
+  defp invalidate!([], _state), do: :ok
+  defp invalidate!(ids, state), do: check!(Invalidation.changed(ids, state), state)
+
+  defp check!({:ok, _}, _state), do: :ok
+  defp check!({:error, reason}, state), do: state.repo.rollback(reason)
+
+  defp insert_nodes([], _state), do: :ok
+
+  defp insert_nodes(rows, state) do
     source = NodeQueries.source(state)
 
     on_conflict =
@@ -600,12 +761,15 @@ defmodule MnemosyneEcto.Backend do
     end
   end
 
-  # Metadata is tenant-scoped, so skip IDs whose node lives in another repo.
+  # Metadata has no repo_id. Keep standalone metadata, but never access another repo's nodes.
+  defp foreign_nodes(node_ids, state) do
+    from n in NodeQueries.base(state),
+      where: n.id in ^node_ids and n.repo_id != ^state.repo_id,
+      select: n.id
+  end
+
   defp delete_metadata_for_ids(node_ids, state) do
-    foreign =
-      from n in NodeQueries.base(state),
-        where: n.id in ^node_ids and n.repo_id != ^state.repo_id,
-        select: n.id
+    foreign = foreign_nodes(node_ids, state)
 
     state
     |> MetadataQueries.base()
@@ -625,6 +789,11 @@ defmodule MnemosyneEcto.Backend do
   defp upsert_metadata(metadata, _state) when map_size(metadata) == 0, do: :ok
 
   defp upsert_metadata(metadata, state) do
+    case state.repo.all(foreign_nodes(Map.keys(metadata), state)) do
+      [] -> :ok
+      ids -> state.repo.rollback({:cross_scope, ids})
+    end
+
     now = DateTime.utc_now()
     source = MetadataQueries.source(state)
 
