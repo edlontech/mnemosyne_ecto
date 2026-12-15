@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.7.0-rc.0](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.6.0...mnemosyne_ecto-v0.7.0-rc.0) (2026-12-15)
+
+
+### Features
+
+* **backend:** expose caller-owned batches and atomic access increments ([6a9cbca](https://github.com/edlontech/mnemosyne_ecto/commit/6a9cbca159c985e0633e95f0ead44dd8142200d4))
+* **backend:** serve graph adjacency from verified V3 edges ([970fb1e](https://github.com/edlontech/mnemosyne_ecto/commit/970fb1e92fc5471ab203bb4b0c96d4d38cd62749))
+* **edges:** add scoped bulk adjacency and transfer operations ([9bdfe50](https://github.com/edlontech/mnemosyne_ecto/commit/9bdfe502bde59975dbde813599adcea4795f2374))
+* **ingestion:** commit scoped owners, receipts and maintenance work atomically ([87ad8a1](https://github.com/edlontech/mnemosyne_ecto/commit/87ad8a11a8e62b3b0e30e5b04a19f1a169ea7c02))
+* **maintenance:** atomically revalidate and merge graph pairs ([b5bdf96](https://github.com/edlontech/mnemosyne_ecto/commit/b5bdf96f860eb24f721301e4099a88c5f7484f24))
+* **maintenance:** lease scoped work and fence stale acknowledgements ([35f10c5](https://github.com/edlontech/mnemosyne_ecto/commit/35f10c52f79582e9ba620fe5a9e883477c4ed2a6))
+* **maintenance:** rank scoped intent and shared-tag neighbors in SQL ([81dd221](https://github.com/edlontech/mnemosyne_ecto/commit/81dd221a9310dca39160f96206b3df0fc80e522a))
+* **migrations:** add scoped V3 edges, keys and pending work ([e88b980](https://github.com/edlontech/mnemosyne_ecto/commit/e88b9809a88f80b1aedd6bf17daf5eb6b564eeaf))
+* **migrations:** backfill and verify graph storage in resumable pages ([0f2d63c](https://github.com/edlontech/mnemosyne_ecto/commit/0f2d63c4ff2c3457743892b4761949c599e46e77))
+* **tags:** index lexical keys and elect scoped exact owners ([82f7936](https://github.com/edlontech/mnemosyne_ecto/commit/82f79368e84569117ece956c75aa78c29a4c7103))
+* **tags:** query bounded lexical merge evidence ([f7ba0a0](https://github.com/edlontech/mnemosyne_ecto/commit/f7ba0a0742e406d435a1a83f0f7ede23b7cc15e1))
+
+
+### Bug Fixes
+
+* **maintenance:** isolate revision writes from vector indexes ([0e973e7](https://github.com/edlontech/mnemosyne_ecto/commit/0e973e781e30321882d29c98e85d8cfe846ddc9c))
+* **maintenance:** share the scope lock in validation and clean up review findings ([88b741c](https://github.com/edlontech/mnemosyne_ecto/commit/88b741cc55b28ce4ad7c91803b25577c58142726))
+
+
+### Performance Improvements
+
+* **maintenance:** guard bounded hydration and measure hub merges ([d72644c](https://github.com/edlontech/mnemosyne_ecto/commit/d72644c895455d715f1f5a569f41a2effef827ab))
+
 ## [0.6.0](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.5.1...mnemosyne_ecto-v0.6.0) (2026-12-11)
 
 

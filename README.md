@@ -20,7 +20,7 @@ These are the published dependencies, not a way to install the unreleased V3 cod
 ```elixir
 def deps do
   [
-    {:mnemosyne_ecto, "~> 0.6.0"}, # x-release-please-version
+    {:mnemosyne_ecto, "~> 0.7.0-rc.0"}, # x-release-please-version
 
     # For PostgreSQL:
     {:postgrex, ">= 0.0.0"},
