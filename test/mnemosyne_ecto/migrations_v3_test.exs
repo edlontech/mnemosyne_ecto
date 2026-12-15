@@ -53,20 +53,6 @@ defmodule MnemosyneEcto.MigrationsV3Test do
     end
   end
 
-  defmodule Work do
-    use Ecto.Schema
-
-    @primary_key false
-    schema "work" do
-      field :tenant_id, :string
-      field :repo_id, :string
-      field :node_id, :string
-      field :operation, :string
-      field :revision, :integer
-      field :available_at, :utc_datetime_usec
-    end
-  end
-
   defmodule FreshInstall do
     use Ecto.Migration
 
@@ -110,7 +96,7 @@ defmodule MnemosyneEcto.MigrationsV3Test do
   end
 
   describe "v3_install_upgrade_and_prefixes" do
-    test "fresh installs and shipped prefixes reach V3 with empty readiness", %{repo: repo} do
+    test "fresh installs and shipped prefixes reach V3", %{repo: repo} do
       assert :ok = migrate(repo, 1, FreshInstall)
 
       assert Migrations.current_version() == 3
@@ -121,20 +107,17 @@ defmodule MnemosyneEcto.MigrationsV3Test do
         assert Migrations.migrated_version(repo, "integration_") == 3
       end
 
-      assert backfill(repo, "v3fresh_") == []
-
       assert :ok = migrate(repo, 2, FreshOlderRequest)
       assert Migrations.migrated_version(repo, "v3fresh_") == 3
-      assert backfill(repo, "v3fresh_") == []
     end
 
-    test "V2 upgrade retains rows and marks only populated scopes incomplete, once", %{
+    test "V2 upgrade preserves node columns and data on repeated migration", %{
       repo: repo
     } do
       assert :ok = migrate(repo, 1, LegacyInstall)
       populate_legacy(repo, "v3legacy_")
       before = snapshot(repo, "v3legacy_")
-
+      columns = repo.query!("SELECT * FROM v3legacy_nodes LIMIT 0").columns
       assert :ok = migrate(repo, 2, LegacyUpgrade)
 
       assert Migrations.migrated_version(repo, "v3legacy_") == 3
@@ -143,36 +126,16 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       assert %{links: %{"membership" => ["tag-1"]}} =
                Enum.find(before.nodes, &(&1.id == "fact-1"))
 
-      assert repo.all(
-               from n in "v3legacy_nodes",
-                 left_join: r in "v3legacy_node_maintenance",
-                 on: r.node_id == n.id and r.tenant_id == n.tenant_id and r.repo_id == n.repo_id,
-                 select: {coalesce(r.revision, 0), r.negative_digest}
-             ) ==
-               [{0, nil}, {0, nil}, {0, nil}]
-
-      for table <- ~w(edges tag_keys node_maintenance maintenance_work) do
+      for table <- ~w(edges tag_keys) do
         assert repo.aggregate("v3legacy_#{table}", :count) == 0
       end
 
-      assert backfill(repo, "v3legacy_") == [
-               {"t1", "r1", "edges", nil, false},
-               {"t1", "r2", "edges", nil, false}
-             ]
-
-      repo.update_all(from(b in "v3legacy_maintenance_backfill", where: b.repo_id == "r1"),
-        set: [phase: "keys", cursor: "fact-1"]
-      )
-
       assert :ok = migrate(repo, 3, LegacyReapply)
-
-      assert backfill(repo, "v3legacy_") == [
-               {"t1", "r1", "keys", "fact-1", false},
-               {"t1", "r2", "edges", nil, false}
-             ]
+      assert repo.query!("SELECT * FROM v3legacy_nodes LIMIT 0").columns == columns
+      assert snapshot(repo, "v3legacy_") == before
     end
 
-    test "rollback before cutover restores V2 and is refused once a scope is activated", %{
+    test "rollback refuses a populated prefix even before backfill", %{
       repo: repo
     } do
       assert :ok = migrate(repo, 1, LegacyInstall)
@@ -180,22 +143,9 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       before = snapshot(repo, "v3legacy_")
       assert :ok = migrate(repo, 2, LegacyUpgrade)
 
-      assert :ok = rollback(repo, 2, LegacyUpgrade)
-      assert Migrations.migrated_version(repo, "v3legacy_") == 2
-      assert snapshot(repo, "v3legacy_") == before
-
-      assert :ok = migrate(repo, 3, LegacyUpgrade)
-
-      repo.update_all(
-        from(b in "v3legacy_maintenance_backfill",
-          update: [set: [phase: "done", ready: type(^true, :boolean)]]
-        ),
-        []
-      )
-
-      assert_raise Ecto.MigrationError, ~r/v3legacy_/, fn -> rollback(repo, 3, LegacyUpgrade) end
+      assert_raise Ecto.MigrationError, ~r/v3legacy_/, fn -> rollback(repo, 2, LegacyUpgrade) end
       assert Migrations.migrated_version(repo, "v3legacy_") == 3
-      assert [{"t1", "r1", "done", nil, true}, _] = backfill(repo, "v3legacy_")
+      assert snapshot(repo, "v3legacy_") == before
     end
 
     test "rollback is refused after a fresh install starts writing V3 data", %{repo: repo} do
@@ -210,7 +160,6 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       assert_raise Ecto.MigrationError, ~r/v3fresh_/, fn -> rollback(repo, 2, FreshInstall) end
       assert_raise Ecto.MigrationError, ~r/v3fresh_/, fn -> rollback(repo, 3, FreshDirectDown) end
       assert Migrations.migrated_version(repo, "v3fresh_") == 3
-      assert backfill(repo, "v3fresh_") == []
     end
   end
 
@@ -270,31 +219,20 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       assert insert(repo, keys, key("r1", "tag-b", "repo", "owner")) == :ok
     end
 
-    test "pending work is unique per operation and subject, scoped and cascades", %{repo: repo} do
-      insert_nodes(repo, "v3fresh_", [{"r1", "fact"}])
-      revisions = "v3fresh_node_maintenance"
-      row = %{tenant_id: "t1", repo_id: "r1", node_id: "fact"}
-      assert insert(repo, revisions, row) == :ok
-      assert insert(repo, revisions, row) == :unique_violation
-      assert insert(repo, revisions, %{row | repo_id: "r2"}) == :foreign_key_violation
-      assert repo.one(from r in revisions, select: {r.revision, r.negative_digest}) == {0, nil}
-      work = {"v3fresh_maintenance_work", Work}
+    test "fresh V3 installs no maintenance tables", %{repo: repo} do
+      sql =
+        case repo do
+          TestRepo.Postgres ->
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'v3fresh_%maintenance%'"
 
-      for operation <- ~w(tags intents semantics) do
-        assert insert(repo, work, work_item("r1", operation)) == :ok
-      end
+          TestRepo.SQLite ->
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'v3fresh_%maintenance%'"
+        end
 
-      assert insert(repo, work, work_item("r1", "tags")) == :unique_violation
-      assert insert(repo, work, work_item("r1", "merges")) == :check_violation
-      assert insert(repo, work, work_item("r2", "tags")) == :foreign_key_violation
-
-      repo.delete_all(from n in "v3fresh_nodes", where: n.id == "fact")
-
-      assert repo.aggregate("v3fresh_maintenance_work", :count) == 0
-      assert repo.aggregate(revisions, :count) == 0
+      assert repo.query!(sql).rows == []
     end
 
-    test "indexes cover scoped identity, both edge directions, owners and claim order", %{
+    test "indexes cover scoped identity, both edge directions and owners", %{
       repo: repo
     } do
       expected = %{
@@ -306,11 +244,6 @@ defmodule MnemosyneEcto.MigrationsV3Test do
         "tag_keys" => [
           {"tenant_id,repo_id,audience_key,value", true, true},
           {"tenant_id,repo_id,node_id", false, false}
-        ],
-        "node_maintenance" => [{"tenant_id,repo_id,node_id", true, false}],
-        "maintenance_work" => [
-          {"tenant_id,repo_id,node_id,operation", true, false},
-          {"tenant_id,repo_id,operation,available_at,node_id", false, false}
         ]
       }
 
@@ -403,17 +336,6 @@ defmodule MnemosyneEcto.MigrationsV3Test do
     }
   end
 
-  defp work_item(repo_id, operation) do
-    %{
-      tenant_id: "t1",
-      repo_id: repo_id,
-      node_id: "fact",
-      operation: operation,
-      revision: 1,
-      available_at: @at
-    }
-  end
-
   defp insert(repo, source, row) do
     repo.transaction(fn -> repo.insert_all(source, [row]) end)
     :ok
@@ -460,13 +382,5 @@ defmodule MnemosyneEcto.MigrationsV3Test do
 
   defp rollback(repo, step, module) do
     Ecto.Migrator.down(repo, 30_000_000_000_000 + step, module, log: false, migration_lock: false)
-  end
-
-  defp backfill(repo, prefix) do
-    repo.all(
-      from b in "#{prefix}maintenance_backfill",
-        order_by: [b.tenant_id, b.repo_id],
-        select: {b.tenant_id, b.repo_id, b.phase, b.cursor, type(b.ready, :boolean)}
-    )
   end
 end

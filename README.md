@@ -13,7 +13,7 @@ The active engine is resolved at runtime from `repo.__adapter__()`. Engine-speci
 
 ## Installation
 
-These are the published dependencies, not a way to install the unreleased V3 code. For local V3 testing, check out `feat/incremental-maintenance` in both sibling repositories. In a disposable checkout of this project, temporarily replace the `:mnemosyne` dependency with `{:mnemosyne, path: "../mnemosyne"}`. Verify `MIX_ENV=test mix run --no-start -e 'IO.inspect Mnemosyne.MaintenanceBackend.module_info(:compile)[:source]'` points to your sibling checkout. Keep the override out of commits and packages.
+V3 requires `mnemosyne_ecto` 0.7, which pulls `{:mnemosyne, "~> 0.12.0-rc.1"}` from Hex. If you use 0.6, follow the [0.7 upgrade guide](guides/updating-to-0.7.md) before switching to V3.
 
 ```elixir
 def deps do
@@ -149,22 +149,11 @@ The source key is scoped to the tenant, repository, and `source_id`. An equal re
 
 PostgreSQL and SQLite expose the same behavior. SQLite internally retries one complete rolled-back transaction only when Exqlite raises its locked `"Database busy"` error. A second busy error or any nonmatching error remains a `StorageError`.
 
-## Scheduling maintenance
+## Decay and tag reuse
 
-Ingestion reuses exact labels and aliases within the same audience and commits pending work with the graph. Similar intents can coexist until an application worker runs. Resolve the correct tenant and open repo in trusted application code. Pass `supervisor:` when using a named supervisor and `authorization:` for protected scopes, including counts. Do not put credentials in job arguments.
+Ingestion reuses exact normalized tag labels and aliases within the same audience. Similar facts and intents remain separate. Ingestion does not enqueue background merges.
 
-```elixir
-alias Mnemosyne.Maintenance
-
-{:ok, counts} = Maintenance.pending("my-project")
-{:ok, tags} = Maintenance.consolidate_tags("my-project", batch_size: 50)
-{:ok, intents} = Maintenance.consolidate_intents("my-project", batch_size: 50)
-{:ok, facts} = Maintenance.consolidate_semantics("my-project", batch_size: 25)
-```
-
-Run one operation per job outside any application transaction. Schedule another batch when `remaining?` is true. Surface errors to your runner for retry; earlier committed merges stand. Counts include delayed and leased work, whereas `remaining?` only covers immediately claimable items. Sweep all three operations periodically: a changed fact can wake a tag, a worker can die, or a notification can be lost. Claims expire after five minutes. Stale decisions cannot acknowledge newer work.
-
-The asynchronous `Mnemosyne.consolidate_tags/2` and `Mnemosyne.consolidate_semantics/2` triggers run one batch, not a drain. Handle `:maintenance_busy` rather than assuming admission. See the core graph maintenance guide for an Oban example and [the hub benchmark](benchmark/maintenance.md) for SQL costs.
+Call `Mnemosyne.decay_nodes/2` to prune low-value memories. Access and reward metadata remain available for scoring. See the core graph maintenance guide for decay, validation and repair.
 
 ## Storage model
 
@@ -174,14 +163,11 @@ The configured prefix creates these tables:
 |-------|---------|
 | `#{prefix}nodes` | Graph nodes with JSON data and embeddings. Legacy links are ignored after cutover. |
 | `#{prefix}edges` | Canonical typed pairs used to reconstruct public links. |
-| `#{prefix}tag_keys` | Scoped lexical keys and exact label/alias owners. |
-| `#{prefix}node_maintenance` | Revisions and rejection digests, separate from vector-indexed rows. |
-| `#{prefix}maintenance_work` | Pending generations, retry times and leases. |
-| `#{prefix}maintenance_backfill` | Per-scope phase, checkpoint and readiness. |
+| `#{prefix}tag_keys` | Scoped exact label and alias owners. |
 | `#{prefix}node_metadata` | Access/reward statistics, immutable audiences, and caller-owned custom metadata. |
 | `#{prefix}ingestions` | Permanent ingestion records keyed by `tenant_id`, `repo_id`, and `source_id`. |
 
-Each ingestion record stores the payload digest, fingerprint version, audience, ordered node IDs, and a microsecond-precision stored timestamp. It intentionally has no graph foreign key: receipt node IDs are historical output, so the receipt remains valid when graph nodes are deleted, decayed, consolidated, or repaired.
+Each ingestion record stores the payload digest, fingerprint version, audience, ordered node IDs, and a microsecond-precision stored timestamp. Receipt IDs are historical output, so the record remains valid when graph nodes are deleted, decayed, or repaired.
 
 On PostgreSQL, vector indexes (HNSW or IVFFlat) are created per node type via partial indexes, avoiding the performance penalty of post-filtering across the full table. On SQLite, similarity search is an exact brute-force scan.
 

@@ -4,8 +4,7 @@ defmodule MnemosyneEcto.Backend do
 
   Persists knowledge graph nodes in a single polymorphic `nodes` table with JSON
   `data` and vector embeddings. Typed edges, metadata and durable ingestion
-  receipts are stored in separate tables. `Mnemosyne.Maintenance` runs in the
-  caller, outside the store, and releases connections before model calls.
+  receipts are stored in separate tables.
 
   `get_ingestion/2` returns the scoped durable record or `nil` without changing
   backend state. `delete_ingestion/2` removes only the scoped source record, leaving
@@ -49,17 +48,12 @@ defmodule MnemosyneEcto.Backend do
   ## V3 storage
 
   Graph adjacency is served from the V3 edges table; public reads batch-hydrate
-  `links` and never read the legacy JSON column. Every graph read and write
-  first requires `MnemosyneEcto.Backfill.ready?/1`, failing closed with
-  `StorageError` reason `:backfill_incomplete` (raised by the `{:ok, ...}`-only
-  reads). The first write to an empty scope records it as ready in the same
-  transaction. Node IDs stored in another tenant or repo are never overwritten
-  or deleted; such writes return reason `{:cross_scope, ids}`. Metadata and
-  ingestion-record callbacks are not gated.
+  `links` and never read the legacy JSON column. Complete the V2 backfill before
+  opening the graph. Writes cannot overwrite or delete nodes in another scope;
+  they return `{:cross_scope, ids}`.
   """
 
   @behaviour Mnemosyne.GraphBackend
-  @behaviour Mnemosyne.MaintenanceBackend
 
   import Ecto.Query
 
@@ -75,14 +69,9 @@ defmodule MnemosyneEcto.Backend do
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias MnemosyneEcto.Adapter
   alias MnemosyneEcto.Audience
-  alias MnemosyneEcto.Backfill
   alias MnemosyneEcto.Edges
+  alias MnemosyneEcto.GraphTransaction
   alias MnemosyneEcto.IngestionSerializer
-  alias MnemosyneEcto.Maintenance.Invalidation
-  alias MnemosyneEcto.Maintenance.Merge
-  alias MnemosyneEcto.Maintenance.TagCandidates
-  alias MnemosyneEcto.Maintenance.VectorCandidates
-  alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.NodeSerializer
   alias MnemosyneEcto.Queries.IngestionQueries
   alias MnemosyneEcto.Queries.MetadataQueries
@@ -109,90 +98,40 @@ defmodule MnemosyneEcto.Backend do
   end
 
   @impl true
-  def maintenance_execution, do: :caller
-
-  @impl true
-  def pending(state), do: maintenance(:pending, state, fn -> Work.pending(state) end)
-
-  @impl true
-  def work_available?(op, state),
-    do: maintenance(:work_available?, state, fn -> Work.work_available?(op, state) end)
-
-  @impl true
-  def claim_work(op, limit, state),
-    do: maintenance(:claim_work, state, fn -> Work.claim_work(op, limit, state) end)
-
-  @impl true
-  def candidates(item, opts, state) do
-    maintenance(:candidates, state, fn ->
-      result = Work.transaction(state, fn -> evidence(item, opts, state) end)
-      with {:ok, evidence} <- result, do: {:ok, evidence, state}
-    end)
-  end
-
-  defp evidence(item, opts, state) do
-    module = if item.operation == :tags, do: TagCandidates, else: VectorCandidates
-
-    with {:ok, _} <- Work.validate(item, state),
-         {:ok, evidence, _} <- module.candidates(item, opts, state) do
-      {:ok, evidence}
-    end
-  end
-
-  @impl true
-  def complete_work(item, state),
-    do: maintenance(:complete_work, state, fn -> Work.complete_work(item, state) end)
-
-  @impl true
-  def release_work(item, state),
-    do: maintenance(:release_work, state, fn -> Work.release_work(item, state) end)
-
-  @impl true
-  def commit_merge(item, decision, state),
-    do: maintenance(:commit_merge, state, fn -> Merge.commit_merge(item, decision, state) end)
+  def atomic_ingestion?, do: true
 
   @impl true
   def record_access(ids, at, state) do
-    maintenance(:record_access, state, fn ->
-      nodes = from n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id
-      at = NodeSerializer.to_utc_usec(at)
+    result =
+      GraphTransaction.run(state, fn ->
+        nodes = from n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id
+        at = NodeSerializer.to_utc_usec(at)
 
-      query =
-        from m in MetadataQueries.base(state),
-          where: m.node_id in subquery(nodes),
-          update: [
-            inc: [access_count: 1],
-            set: [
-              last_accessed_at:
-                fragment(
-                  "CASE WHEN ? > ? THEN ? ELSE ? END",
-                  m.last_accessed_at,
-                  type(^at, :utc_datetime_usec),
-                  m.last_accessed_at,
-                  type(^at, :utc_datetime_usec)
-                )
+        query =
+          from m in MetadataQueries.base(state),
+            where: m.node_id in subquery(nodes),
+            update: [
+              inc: [access_count: 1],
+              set: [
+                last_accessed_at:
+                  fragment(
+                    "CASE WHEN ? > ? THEN ? ELSE ? END",
+                    m.last_accessed_at,
+                    type(^at, :utc_datetime_usec),
+                    m.last_accessed_at,
+                    type(^at, :utc_datetime_usec)
+                  )
+              ]
             ]
-          ]
 
-      # Take the scope lock before touching metadata, just like merges and exact reuse.
-      Work.graph_transaction(state, fn ->
         state.repo.update_all(query, [])
         {:ok, state}
       end)
-    end)
-  end
-
-  defp maintenance(operation, state, fun) do
-    result = if Backfill.ready?(state), do: fun.(), else: {:error, :backfill_incomplete}
 
     case result do
-      {:error, :stale} = stale -> stale
-      {:error, reason} -> {:error, storage_error(operation, reason)}
-      result -> result
+      {:ok, _} -> {:ok, state}
+      {:error, reason} -> {:error, storage_error(:record_access, reason)}
     end
-  rescue
-    error in [DBConnection.ConnectionError, Postgrex.Error, Exqlite.Error] ->
-      {:error, storage_error(operation, error)}
   end
 
   @impl true
@@ -255,7 +194,7 @@ defmodule MnemosyneEcto.Backend do
     Telemetry.span(:commit_ingestion, metadata, fn ->
       result =
         try do
-          Work.graph_transaction(state, fn ->
+          GraphTransaction.run(state, fn ->
             commit_ingestion_transaction(record, changeset, state)
           end)
           |> normalize_commit_result(state)
@@ -291,7 +230,7 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:apply_changeset, metadata, fn ->
       result =
-        Work.graph_transaction(state, fn ->
+        GraphTransaction.run(state, fn ->
           {resolved, _} = resolve_tags(changeset, state)
           persist_changeset(resolved, state)
           {:ok, state}
@@ -318,13 +257,12 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:delete_nodes, metadata, fn ->
       result =
-        Work.graph_transaction(state, fn ->
+        GraphTransaction.run(state, fn ->
           removed =
             state.repo.all(
               from n in NodeQueries.scoped(state), where: n.id in ^node_ids, select: n.id
             )
 
-          invalidate!(removed, state)
           check!(TagKeys.reassign(removed, state), state)
           delete_metadata_for_ids(node_ids, state)
           {:ok, delete_nodes_by_ids(node_ids, state)}
@@ -350,8 +288,6 @@ defmodule MnemosyneEcto.Backend do
       vf_module = Map.get(vf_config, :module, Mnemosyne.ValueFunction.Default)
 
       try do
-        ready!(:find_candidates, state)
-
         rows_by_type =
           Enum.map(node_types, fn type ->
             params = get_in(vf_config, [:params, type]) || %{}
@@ -415,7 +351,6 @@ defmodule MnemosyneEcto.Backend do
     metadata = %{tenant_id: state.tenant_id, repo_id: state.repo_id, node_id: id}
 
     Telemetry.span(:get_node, metadata, fn ->
-      ready!(:get_node, state)
       nodes = state |> NodeQueries.scoped() |> NodeQueries.by_ids([id]) |> load!(state)
       {{:ok, List.first(nodes), state}, %{}}
     end)
@@ -423,8 +358,6 @@ defmodule MnemosyneEcto.Backend do
 
   @impl true
   def get_linked_nodes(node_ids, _edge_type, state) do
-    ready!(:get_linked_nodes, state)
-
     {:ok,
      state |> NodeQueries.scoped() |> NodeQueries.by_ids(Enum.uniq(node_ids)) |> load!(state),
      state}
@@ -434,8 +367,6 @@ defmodule MnemosyneEcto.Backend do
   def get_nearest_nodes([], _node_types, _vectors, _limit, state), do: {:ok, [], state}
 
   def get_nearest_nodes(ids, node_types, vectors, limit, state) do
-    ready!(:get_nearest_nodes, state)
-
     query =
       state
       |> NodeQueries.scoped()
@@ -463,7 +394,6 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:get_nodes_by_type, metadata, fn ->
       try do
-        ready!(:get_nodes_by_type, state)
         nodes = state |> NodeQueries.scoped() |> NodeQueries.by_types(node_types) |> load!(state)
         {{:ok, nodes, state}, %{}}
       rescue
@@ -480,8 +410,6 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:get_tags_by_labels, metadata, fn ->
       try do
-        ready!(:get_tags_by_labels, state)
-
         tags =
           state
           |> NodeQueries.scoped()
@@ -535,13 +463,10 @@ defmodule MnemosyneEcto.Backend do
   end
 
   defp write_metadata(entries, state, write) do
-    Work.transaction(state, fn ->
-      ready = Work.lock_scope(state)
-      changed = if ready, do: audience_changes(entries, state), else: []
-      invalidate!(changed, state)
+    GraphTransaction.run(state, fn ->
+      changed = audience_changes(entries, state)
       write.()
       reindex(changed, state)
-      invalidate!(changed, state)
       {:ok, state}
     end)
   end
@@ -636,10 +561,6 @@ defmodule MnemosyneEcto.Backend do
       stored.payload_digest == supplied.payload_digest
   end
 
-  defp ready!(operation, state) do
-    Backfill.ready?(state) || raise storage_error(operation, :backfill_incomplete)
-  end
-
   defp load!(query, state) do
     query
     |> state.repo.all()
@@ -724,21 +645,16 @@ defmodule MnemosyneEcto.Backend do
         &NodeSerializer.to_storage_row(&1, state.tenant_id, state.repo_id, state.adapter)
       )
 
-    {changed_rows, replacing?} = changed_rows(rows, state)
+    changed_rows = changed_rows(rows, state)
     classified = audience_changes(changeset.metadata, state)
-    edges = Edges.changed_roots(changeset, state)
     nodes = Enum.uniq(Enum.map(changed_rows, & &1.id) ++ classified)
-    changed = Enum.uniq(nodes ++ edges)
-    # Additions and link-only writes preserve every old neighbor. One pass after insert suffices.
-    if replacing? or classified != [], do: invalidate!(changed, state)
     insert_nodes(changed_rows, state)
     check!(Edges.apply_changeset(changeset, state), state)
     upsert_metadata(changeset.metadata, state)
     reindex(nodes, state)
-    invalidate!(changed, state)
   end
 
-  defp changed_rows([], _state), do: {[], false}
+  defp changed_rows([], _state), do: []
 
   defp changed_rows(rows, state) do
     ids = Enum.map(rows, & &1.id)
@@ -751,12 +667,8 @@ defmodule MnemosyneEcto.Backend do
       |> state.repo.all()
       |> Map.new()
 
-    changed = Enum.reject(rows, &({&1.type, &1.data, &1.embedding} == stored[&1.id]))
-    {changed, map_size(stored) > 0}
+    Enum.reject(rows, &({&1.type, &1.data, &1.embedding} == stored[&1.id]))
   end
-
-  defp invalidate!([], _state), do: :ok
-  defp invalidate!(ids, state), do: check!(Invalidation.changed(ids, state), state)
 
   defp check!({:ok, _}, _state), do: :ok
   defp check!({:error, reason}, state), do: state.repo.rollback(reason)

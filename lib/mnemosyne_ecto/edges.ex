@@ -19,7 +19,7 @@ defmodule MnemosyneEcto.Edges do
   alias Mnemosyne.Graph.Changeset
   alias Mnemosyne.Graph.Edge
   alias Mnemosyne.Graph.Node, as: NodeProtocol
-  alias MnemosyneEcto.Adapter
+
   alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Queries.MetadataQueries
   alias MnemosyneEcto.Queries.NodeQueries
@@ -71,56 +71,6 @@ defmodule MnemosyneEcto.Edges do
     end
   end
 
-  @doc false
-  @spec changed_roots(Changeset.t(), map()) :: [String.t()]
-  def changed_roots(%Changeset{additions: additions, links: links}, state) do
-    replaced = Enum.map(additions, &NodeProtocol.id/1)
-    pairs = canonical_pairs(additions, links)
-    ids = Enum.uniq(for {a, b, _} <- pairs, id <- [a, b], do: id) -- replaced
-
-    existing =
-      from(n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id) |> state.repo.all()
-
-    present = MapSet.new(replaced ++ existing)
-
-    proposed =
-      for {a, b, type} <- pairs,
-          MapSet.member?(present, a),
-          MapSet.member?(present, b),
-          do: %{node_a: a, node_b: b, type: Atom.to_string(type)}
-
-    added = proposed |> Enum.chunk_every(@batch) |> Enum.flat_map(&missing_pairs(&1, state))
-    endpoints = for {a, b} <- added, id <- [a, b], do: id
-
-    # With all proposed pairs present, only a larger stored degree means an edge was removed.
-    degree = Enum.frequencies(for row <- proposed, id <- [row.node_a, row.node_b], do: id)
-
-    removed =
-      for chunk <- Enum.chunk_every(replaced, @batch),
-          {id, count} <-
-            state.repo.all(
-              from e in subquery(neighbors(chunk, state)), group_by: e.id, select: {e.id, count()}
-            ),
-          count > Map.get(degree, id, 0),
-          do: id
-
-    Enum.uniq(endpoints ++ removed)
-  end
-
-  defp missing_pairs(rows, state) do
-    types = %{node_a: :string, node_b: :string, type: :string}
-
-    from(p in values(rows, types),
-      left_join: e in ^source(state),
-      on:
-        e.tenant_id == ^state.tenant_id and e.repo_id == ^state.repo_id and
-          e.type == p.type and e.node_a == p.node_a and e.node_b == p.node_b,
-      where: is_nil(e.node_a),
-      select: {p.node_a, p.node_b}
-    )
-    |> state.repo.all()
-  end
-
   defp canonical_pairs(additions, links) do
     additions
     |> Enum.flat_map(&snapshot_links/1)
@@ -155,68 +105,6 @@ defmodule MnemosyneEcto.Edges do
     Enum.map(nodes, fn node ->
       %{node | links: Map.get(adjacency, NodeProtocol.id(node), Edge.empty_links())}
     end)
-  end
-
-  @doc """
-  Moves every edge of `loser` onto `survivor` inside the database.
-
-  One insert-from-select recanonicalizes the endpoints, skips pairs the survivor
-  already has and drops the direct link between the two, then the loser's own
-  rows are deleted. Both IDs must be distinct nodes of this scope with the same
-  audience.
-  """
-  @spec transfer(String.t(), String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def transfer(id, id, _state), do: {:error, {:self_transfer, id}}
-
-  def transfer(loser, survivor, state) do
-    with {:ok, stored} <- scoped_audiences([loser, survivor], state),
-         :ok <- all_stored([loser, survivor], stored),
-         :ok <- same_audience([{loser, survivor, nil}], audiences(stored, %{})) do
-      transaction(state, fn ->
-        state.repo.insert_all(source(state), transfer_query(loser, survivor, state),
-          on_conflict: :nothing
-        )
-
-        delete_incident([loser], state)
-      end)
-    end
-  end
-
-  defp all_stored(ids, stored) do
-    case Enum.reject(ids, &is_map_key(stored, &1)) do
-      [] -> :ok
-      missing -> {:error, {:missing, missing}}
-    end
-  end
-
-  defp transfer_query(loser, survivor, state) do
-    collation = byte_order(state.adapter)
-
-    from o in subquery(neighbors([loser], state)),
-      where: o.other != ^survivor,
-      select: %{
-        tenant_id: ^state.tenant_id,
-        repo_id: ^state.repo_id,
-        type: o.type,
-        node_a:
-          fragment(
-            "CASE WHEN ? < ? COLLATE ? THEN ? ELSE ? END",
-            o.other,
-            ^survivor,
-            identifier(^collation),
-            o.other,
-            ^survivor
-          ),
-        node_b:
-          fragment(
-            "CASE WHEN ? < ? COLLATE ? THEN ? ELSE ? END",
-            o.other,
-            ^survivor,
-            identifier(^collation),
-            ^survivor,
-            o.other
-          )
-      }
   end
 
   defp scoped_audiences(ids, state) do
@@ -269,7 +157,9 @@ defmodule MnemosyneEcto.Edges do
   defp canonical({a, b, type}), do: {b, a, type}
 
   # One probe per endpoint index. An OR here scans unrelated edges in the scope.
-  defp neighbors(ids, state) do
+  @doc "Scoped endpoint pairs for a batch of IDs, without hydrating nodes."
+  @spec neighbors([String.t()], map()) :: Ecto.Query.t()
+  def neighbors(ids, state) do
     reverse =
       from e in scoped(state),
         where: e.node_b in ^ids,
@@ -296,8 +186,4 @@ defmodule MnemosyneEcto.Edges do
   end
 
   defp source(state), do: "#{state.prefix}edges"
-
-  # The V3 canonical-endpoint check compares bytes; PostgreSQL needs the C collation for that.
-  defp byte_order(Adapter.Postgres), do: "C"
-  defp byte_order(Adapter.SQLite), do: "BINARY"
 end

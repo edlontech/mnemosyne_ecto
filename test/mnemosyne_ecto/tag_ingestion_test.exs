@@ -1,7 +1,5 @@
-defmodule MnemosyneEcto.MaintenanceIngestionTest do
+defmodule MnemosyneEcto.TagIngestionTest do
   use ExUnit.Case, async: false, parameterize: MnemosyneEcto.DataCase.repos()
-
-  import Ecto.Query
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Mnemosyne.Errors.Framework.StorageError
@@ -12,7 +10,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
   alias Mnemosyne.IngestionReceipt
   alias Mnemosyne.NodeMetadata
   alias MnemosyneEcto.Backend
-  alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.TagKeys
 
   setup %{repo: repo} = context do
@@ -20,6 +17,11 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     id = Ecto.UUID.generate()
     {:ok, state} = Backend.init(repo: repo, tenant_id: id, repo_id: id)
     {:ok, state: state}
+  end
+
+  test "atomic ingestion does not require consolidation callbacks" do
+    assert Backend.atomic_ingestion?()
+    refute function_exported?(Backend, :claim_work, 3)
   end
 
   @tag :race
@@ -58,10 +60,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
       Sandbox.unboxed_run(repo, fn ->
         for {record, _} <- contenders, do: Backend.delete_ingestion(record.source_id, s)
         Backend.delete_nodes(Enum.flat_map(contenders, fn {r, _} -> r.receipt.node_ids end), s)
-
-        repo.delete_all(
-          from p in "mnemosyne_maintenance_backfill", where: p.tenant_id == ^s.tenant_id
-        )
       end)
     end)
 
@@ -92,8 +90,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
       assert Map.keys(metadata) == [owner]
       assert metadata[owner].access_count == 2
 
-      assert {:ok, [leased], _} = Work.claim_work(:tags, 1, s)
-
       for {{record, cs}, result} <- Enum.zip(contenders, results) do
         [tag, fact] = record.receipt.node_ids
         expected = %{record.receipt | node_ids: if(tag == owner, do: [tag, fact], else: [fact])}
@@ -103,8 +99,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
         assert {:error, %IngestionError{reason: :source_conflict}} =
                  Backend.commit_ingestion(%{record | payload_digest: <<2>>}, cs, s)
       end
-
-      assert {:ok, _} = Work.complete_work(leased, s)
     end)
   end
 
@@ -130,28 +124,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert %{"ff" => "public"} = TagKeys.owners(["ff"], nil, s)
   end
 
-  test "long_label_wakes_existing_acronym", %{state: s} do
-    short = %Tag{id: "short", label: "MCP"}
-    long = %Tag{id: "long", label: "Model Context Protocol"}
-
-    for {first, second} <- [{short, long}, {long, short}] do
-      assert {:ok, _} = Backend.apply_changeset(Changeset.add_node(Changeset.new(), first), s)
-      assert {:ok, [item], _} = Work.claim_work(:tags, 1, s)
-      assert {:ok, _} = Work.complete_work(item, s)
-      assert {:ok, _} = Backend.apply_changeset(Changeset.add_node(Changeset.new(), second), s)
-      assert {:ok, items, _} = Work.claim_work(:tags, 3, s)
-      assert Enum.sort(Enum.map(items, & &1.id)) == ["long", "short"]
-      assert Enum.find(items, &(&1.id == first.id)).revision > item.revision
-      assert {:ok, _} = Backend.delete_nodes([second.id], s)
-      for old <- items, do: assert({:error, :stale} = Work.complete_work(old, s))
-      assert {:ok, [next], _} = Work.claim_work(:tags, 2, s)
-      assert next.id == first.id
-      assert TagKeys.owners([second.label], nil, s) == %{}
-      assert {:ok, _} = Backend.delete_nodes([first.id], s)
-    end
-  end
-
-  test "unchanged snapshots, exact reuse and access metadata leave leases and completed work alone",
+  test "exact alias reuse preserves access metadata",
        %{state: s} do
     cs =
       Changeset.new()
@@ -165,9 +138,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
       |> Changeset.add_link("tag", "fact", :membership)
 
     assert {:ok, _} = Backend.apply_changeset(cs, s)
-    assert {:ok, [tag], _} = Work.claim_work(:tags, 1, s)
-    assert {:ok, [fact], _} = Work.claim_work(:semantics, 1, s)
-    assert {:ok, _} = Work.complete_work(fact, s)
     assert {:ok, _} = Backend.apply_changeset(cs, s)
     assert {:ok, _} = Backend.update_metadata(%{"fact" => NodeMetadata.new(access_count: 7)}, s)
 
@@ -180,33 +150,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert {:ok, :inserted, %{node_ids: []}, _} =
              Backend.commit_ingestion(record("alias", ["alias"], nil), reused, s)
 
-    assert {:ok, _} = Work.complete_work(tag, s)
-    assert {:ok, %{tags: 0, semantics: 0}, _} = Work.pending(s)
-  end
-
-  test "link only, prompt edit, snapshot removal and forget invalidate both neighborhoods", %{
-    state: s
-  } do
-    fact = %Semantic{id: "fact", proposition: "original", confidence: 1.0}
-    tag = %Tag{id: "tag", label: "Data Base"}
-    cs = Changeset.new() |> Changeset.add_node(tag) |> Changeset.add_node(fact)
-    assert {:ok, _} = Backend.apply_changeset(cs, s)
-    link = Changeset.add_link(Changeset.new(), "fact", "tag", :membership)
-    edit = Changeset.add_node(link, %{fact | proposition: "edited"})
-    unlink = Changeset.add_node(Changeset.new(), tag)
-
-    for change <- [link, edit, unlink, link] do
-      assert {:ok, [leased], _} = Work.claim_work(:tags, 1, s)
-      assert {:ok, [other], _} = Work.claim_work(:semantics, 1, s)
-      assert {:ok, _} = Backend.apply_changeset(change, s)
-      assert {:error, :stale} = Work.complete_work(leased, s)
-      assert {:error, :stale} = Work.complete_work(other, s)
-    end
-
-    assert {:ok, [leased], _} = Work.claim_work(:tags, 1, s)
-    assert {:ok, _} = Backend.delete_nodes(["fact"], s)
-    assert {:error, :stale} = Work.complete_work(leased, s)
-    assert {:ok, %{tags: 1, semantics: 0}, _} = Work.pending(s)
+    assert {:ok, %{"fact" => %{access_count: 7}}, _} = Backend.get_metadata(["fact"], s)
   end
 
   test "a newly classified owner cannot absorb a public addition in the same write", %{state: s} do
@@ -228,7 +172,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
              Backend.get_metadata(["owner", "new"], s)
   end
 
-  test "receipt failure after key election rolls back owners, edges, metadata and work", %{
+  test "receipt failure after key election rolls back owners, edges and metadata", %{
     state: s
   } do
     cs =
@@ -249,7 +193,6 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert {:ok, metadata, _} = Backend.get_metadata(["tag"], s)
     assert metadata == %{}
     assert TagKeys.owners(["data-base"], nil, s) == %{}
-    assert {:ok, %{tags: 0, semantics: 0}, _} = Work.pending(s)
   end
 
   test "raw rename and new ownership in one changeset use the final labels", %{state: s} do

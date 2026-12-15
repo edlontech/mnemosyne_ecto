@@ -10,18 +10,12 @@ defmodule MnemosyneEcto.EdgeCutoverTest do
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.Forget
   alias MnemosyneEcto.Backend
-  alias MnemosyneEcto.Migrations
   alias MnemosyneEcto.Queries.NodeQueries
 
   @at ~U[2026-01-01 00:00:00.000000Z]
   @vf %{module: Mnemosyne.ValueFunction.Default, params: %{}}
 
-  defmodule OldSchema do
-    use Ecto.Migration
-    def up, do: Migrations.up(version: 2, embedding_dimensions: 3, prefix: "cutold_")
-  end
-
-  test "not_ready_fails_closed", %{state: state, repo: repo} do
+  test "fresh graph writes store links only as edges", %{state: state, repo: repo} do
     fresh = %{state | repo_id: "fresh"}
     assert {:ok, ^fresh} = Backend.init(Map.to_list(fresh))
     cs = %Changeset{additions: [tag("f-1", "first", links: %{membership: MapSet.new(["f-2"])})]}
@@ -29,52 +23,9 @@ defmodule MnemosyneEcto.EdgeCutoverTest do
     assert {:ok, ^fresh} =
              Backend.apply_changeset(%{cs | additions: [tag("f-2") | cs.additions]}, fresh)
 
-    assert progress(repo, fresh) == {"done", nil, true}
     assert raw_links(repo, "f-1") == %{}
     assert {:ok, %Tag{links: %{membership: m}}, _} = Backend.get_node("f-1", fresh)
     assert m == MapSet.new(["f-2"])
-
-    insert_node(state, id: "legacy", type: "tag", data: %{"label" => "legacy"})
-
-    assert Enum.all?(
-             closed(state, "legacy"),
-             &match?(%StorageError{reason: :backfill_incomplete}, &1)
-           )
-
-    assert progress(repo, state) == nil
-    assert_unchanged(state)
-
-    repo.insert_all("mnemosyne_maintenance_backfill", [
-      %{tenant_id: "t1", repo_id: "r1", phase: "verify", cursor: "c"},
-      %{tenant_id: "t1", repo_id: "empty", phase: "edges", cursor: nil}
-    ])
-
-    assert Enum.all?(
-             closed(state, "legacy"),
-             &match?(%StorageError{reason: :backfill_incomplete}, &1)
-           )
-
-    assert progress(repo, state) == {"verify", "c", false}
-    assert_unchanged(state)
-
-    empty = %{state | repo_id: "empty"}
-
-    assert {:error, %StorageError{reason: :backfill_incomplete}} =
-             Backend.apply_changeset(cs, empty)
-
-    assert progress(repo, empty) == {"edges", nil, false}
-
-    Ecto.Migrator.up(repo, 31_000_000_000_001, OldSchema, log: false, migration_lock: false)
-    old = %{state | prefix: "cutold_"}
-
-    insert_node(old,
-      id: "old",
-      type: "tag",
-      data: %{"label" => "legacy"},
-      links: %{membership: MapSet.new(["x"])}
-    )
-
-    assert Enum.all?(closed(old, "old"), &is_exception/1)
   end
 
   test "edge_reads_ignore_stale_json", %{state: state, repo: repo} do
@@ -161,6 +112,14 @@ defmodule MnemosyneEcto.EdgeCutoverTest do
            }
   end
 
+  test "a foreign repo cannot classify another repo's owner", %{state: s} do
+    insert_node(s, %{id: "foreign", repo_id: "r2"})
+    meta = NodeMetadata.new(audience: [{"acme", "eng"}])
+    assert {:error, _} = Backend.update_metadata(%{"foreign" => meta}, s)
+    assert {:ok, metadata, _} = Backend.get_metadata(["foreign"], %{s | repo_id: "r2"})
+    assert metadata == %{}
+  end
+
   test "scoped writes never overwrite or delete another repository's node", %{state: state} do
     metadata = NodeMetadata.new(created_at: @at, custom: %{"owner" => "r1"})
 
@@ -199,41 +158,6 @@ defmodule MnemosyneEcto.EdgeCutoverTest do
 
     assert links.membership == MapSet.new(["t-a"])
     assert {:ok, %{"shared" => ^metadata}, _} = Backend.get_metadata(["shared"], state)
-  end
-
-  defp closed(state, id) do
-    cs = %Changeset{additions: [tag("new")], links: [{"new", id, :membership}]}
-
-    raising = [
-      fn -> Backend.get_node(id, state) end,
-      fn -> Backend.get_linked_nodes([id], nil, state) end,
-      fn -> Backend.get_nearest_nodes([id], [:tag], [[0.1, 0.2, 0.3]], 1, state) end
-    ]
-
-    returning = [
-      fn -> Backend.get_nodes_by_type([:tag], state) end,
-      fn -> Backend.get_tags_by_labels(["legacy"], state) end,
-      fn -> Backend.find_candidates([:tag], [0.1, 0.2, 0.3], [], @vf, [], state) end,
-      fn -> Backend.apply_changeset(cs, state) end,
-      fn -> Backend.commit_ingestion(record("closed", ["new"]), cs, state) end,
-      fn -> Backend.delete_nodes([id], state) end
-    ]
-
-    Enum.map(raising, fn op -> catch_error(op.()) end) ++
-      Enum.map(returning, fn op ->
-        assert {:error, error} = op.()
-        error
-      end)
-  end
-
-  defp assert_unchanged(state) do
-    ids = state |> NodeQueries.scoped() |> select([n], n.id) |> state.repo.all()
-    assert ids == ["legacy"]
-
-    for table <- ~w(mnemosyne_edges mnemosyne_ingestions) do
-      assert state.repo.aggregate(from(r in table, where: r.repo_id == ^state.repo_id), :count) ==
-               0
-    end
   end
 
   defp stale!(state) do
@@ -275,14 +199,6 @@ defmodule MnemosyneEcto.EdgeCutoverTest do
     after
       0 -> n
     end
-  end
-
-  defp progress(repo, state) do
-    repo.one(
-      from p in "mnemosyne_maintenance_backfill",
-        where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id,
-        select: {p.phase, p.cursor, type(p.ready, :boolean)}
-    )
   end
 
   defp raw_links(repo, id) do

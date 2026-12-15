@@ -7,7 +7,6 @@ defmodule MnemosyneEcto.EdgesTest do
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.NodeMetadata
   alias MnemosyneEcto.Edges
-  alias MnemosyneEcto.Queries.NodeQueries
 
   @protected [{"acme", "eng"}]
 
@@ -184,80 +183,5 @@ defmodule MnemosyneEcto.EdgesTest do
     assert chain_adjacency["chain-0001"].sibling == MapSet.new(["chain-0002"])
     assert chain_adjacency["chain-0501"].sibling == MapSet.new(["chain-0500", "chain-0502"])
     assert chain_adjacency["chain-1001"] == links(sibling: ["chain-1000"])
-  end
-
-  test "transfer_is_set_based", %{state: state, repo: repo} do
-    hub = ["Z-up" | for(i <- 1..40, do: "hub-#{i}")]
-    ids = ~w(A-low k-lose l-mid m-surv z-high shared p-lose p-other p-surv) ++ hub
-    for id <- ids, do: node!(state, id)
-    node!(state, "x-repo", %{repo_id: "r2"})
-    audience!(state, "k-lose", :repo)
-    for id <- ~w(p-lose p-other p-surv), do: audience!(state, id, @protected)
-
-    links =
-      [
-        {"k-lose", "A-low", :membership},
-        {"k-lose", "l-mid", :hierarchical},
-        {"k-lose", "z-high", :provenance},
-        {"k-lose", "shared", :sibling},
-        {"m-surv", "shared", :sibling},
-        {"k-lose", "shared", :provenance},
-        {"k-lose", "m-surv", :membership},
-        {"A-low", "z-high", :sibling}
-      ] ++ Enum.map(hub, &{"k-lose", &1, :membership})
-
-    assert {:ok, ^state} = Edges.apply_changeset(%Changeset{links: links}, state)
-
-    {result, queries} =
-      count_edge_queries(repo, fn -> Edges.transfer("k-lose", "m-surv", state) end)
-
-    assert {:ok, ^state} = result
-    assert queries == 2
-
-    adjacency = adjacency(state, ~w(m-surv k-lose A-low l-mid z-high shared hub-40))
-
-    assert adjacency["m-surv"] ==
-             links(
-               membership: ["A-low" | hub],
-               hierarchical: ["l-mid"],
-               provenance: ["z-high", "shared"],
-               sibling: ["shared"]
-             )
-
-    assert adjacency["k-lose"] == Edge.empty_links()
-    assert adjacency["A-low"] == links(membership: ["m-surv"], sibling: ["z-high"])
-    assert adjacency["l-mid"] == links(hierarchical: ["m-surv"])
-    assert adjacency["z-high"] == links(provenance: ["m-surv"], sibling: ["A-low"])
-    assert adjacency["shared"] == links(provenance: ["m-surv"], sibling: ["m-surv"])
-    assert adjacency["hub-40"] == links(membership: ["m-surv"])
-
-    assert {:ok, ^state} = Edges.transfer("z-high", "A-low", state)
-
-    assert adjacency(state, ["A-low"])["A-low"] ==
-             links(membership: ["m-surv"], provenance: ["m-surv"])
-
-    nodes = NodeQueries.source(state)
-    repo.delete_all(from n in nodes, where: n.id in ["k-lose", "l-mid"])
-
-    assert adjacency(state, ["m-surv"])["m-surv"].hierarchical == MapSet.new()
-    assert adjacency(state, ["m-surv"])["m-surv"].membership == MapSet.new(["A-low" | hub])
-
-    assert {:ok, ^state} =
-             Edges.apply_changeset(%Changeset{links: [{"p-lose", "p-other", :sibling}]}, state)
-
-    assert {:error, {:audience_mismatch, ["m-surv", "p-lose"]}} =
-             Edges.transfer("p-lose", "m-surv", state)
-
-    assert adjacency(state, ~w(p-lose m-surv))["p-lose"] == links(sibling: ["p-other"])
-    assert {:ok, ^state} = Edges.transfer("p-lose", "p-surv", state)
-
-    assert adjacency(state, ~w(p-lose p-surv)) == %{
-             "p-lose" => Edge.empty_links(),
-             "p-surv" => links(sibling: ["p-other"])
-           }
-
-    assert {:error, {:cross_scope, ["x-repo"]}} = Edges.transfer("x-repo", "m-surv", state)
-    assert {:error, {:missing, ["ghost"]}} = Edges.transfer("m-surv", "ghost", state)
-    assert {:error, {:self_transfer, "m-surv"}} = Edges.transfer("m-surv", "m-surv", state)
   end
 end

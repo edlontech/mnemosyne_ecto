@@ -8,8 +8,8 @@ defmodule MnemosyneEcto.Migrations do
   correct DDL for PostgreSQL with pgvector or SQLite with sqlite-vec. V1 creates
   all three dynamically prefixed tables: graph nodes, node metadata, and permanent
   ingestion records. V2 adds immutable audiences and JSON caller metadata.
-  V3 adds typed edges, scoped lexical keys, node maintenance state, pending
-  work and backfill checkpoints. The migration does not copy legacy links.
+  V3 adds typed edges and scoped tag keys. The migration does not copy
+  legacy links. Complete the backfill before starting application traffic.
 
   ## Usage
 
@@ -28,11 +28,12 @@ defmodule MnemosyneEcto.Migrations do
       def up, do: MnemosyneEcto.Migrations.up(version: 3, prefix: "mnemosyne_")
       def down, do: MnemosyneEcto.Migrations.down(version: 3, prefix: "mnemosyne_")
 
-  Outside the migration, repeat `MnemosyneEcto.Backfill.step/1` for every
-  tenant and repo until `{:ok, :ready}`. Stop and investigate errors. Check
-  counts, receipts and readiness before starting V3 writers. Empty new scopes
-  need no backfill. Once any scope is live, V3 refuses schema-only rollback:
-  the JSON links are stale. Restore a backup plus replay or use a verified
+  Outside the migration, call `MnemosyneEcto.Backfill.run/1` per tenant and
+  repo, or schedule `MnemosyneEcto.Backfill.step/1` with the returned cursor
+  until `{:ok, :done}`. Stop and investigate errors. Check
+  counts and receipts before starting V3 writers. Empty new scopes need no
+  backfill. V3 refuses schema-only rollback if any nodes exist under the
+  prefix because the JSON links may be stale. Restore a backup plus replay or use a verified
   reverse export instead. See [Updating to 0.7](updating-to-0-7.html)
   for the full procedure.
 

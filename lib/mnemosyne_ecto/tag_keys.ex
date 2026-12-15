@@ -9,7 +9,7 @@ defmodule MnemosyneEcto.TagKeys do
   resolves to through `owners/3`.
 
   The owner of a key is elected among the tags holding it: a label beats an
-  alias, then `Mnemosyne.Pipeline.TagConsolidator.survivor_rank/3` orders them
+  alias, then `Mnemosyne.Pipeline.TagKeys.owner_rank/3` orders them
   by membership edges, creation and ID. A key is re-elected only when a tag
   holding it is indexed or reassigned, so membership changes alone do not move
   ownership.
@@ -60,6 +60,7 @@ defmodule MnemosyneEcto.TagKeys do
     rows =
       for tag <- tags,
           {kind, value} <- LexicalKeys.entries(tag.label, Map.get(tag, :aliases)),
+          kind in [:label, :alias],
           do: row(state, audiences[tag.id], Atom.to_string(kind), value, tag.id)
 
     exact = for row <- rows, row.kind in @exact, do: {row.audience_key, row.value}
@@ -71,7 +72,7 @@ defmodule MnemosyneEcto.TagKeys do
 
   @doc """
   Removes every key of the given tags and re-elects the owners of the exact keys
-  they owned, before the tags themselves are merged away or deleted.
+  they owned, before the tags themselves are deleted.
 
   IDs without keys in this scope are ignored, so a replay after the tags are
   gone does nothing. Conflicts return `{:error, {:owner_conflict, keys}}` as in
@@ -143,7 +144,7 @@ defmodule MnemosyneEcto.TagKeys do
     |> state.repo.all()
   end
 
-  # Ranks holders per key in SQL in TagConsolidator.survivor_rank/3 order, a label
+  # Ranks holders per key in SQL in TagKeys.owner_rank/3 order, a label
   # first, so only one winner per key is read. Node creation is NOT NULL.
   defp winners(keys, state) do
     edges = "#{state.prefix}edges"

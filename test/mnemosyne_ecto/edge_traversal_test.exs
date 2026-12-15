@@ -5,7 +5,7 @@ defmodule MnemosyneEcto.EdgeTraversalTest do
   alias Mnemosyne.Graph.Node.Tag
   alias MnemosyneEcto.Edges
 
-  test "hydration and transfer probe both endpoint indexes in one read", %{
+  test "hydration probes both endpoint indexes in one read", %{
     state: state,
     repo: repo
   } do
@@ -27,12 +27,8 @@ defmodule MnemosyneEcto.EdgeTraversalTest do
     try do
       assert [b] = Edges.hydrate([%Tag{id: "b", label: "B"}], state)
       assert b.links.membership == MapSet.new(["a", "c"])
-      assert {:ok, _} = Edges.transfer("b", "d", state)
-
-      for _ <- 1..2 do
-        assert_received {^ref, query}
-        assert query =~ "UNION ALL"
-      end
+      assert_received {^ref, query}
+      assert query =~ "UNION ALL"
 
       refute_received {^ref, _}
     after

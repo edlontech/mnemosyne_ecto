@@ -1,4 +1,4 @@
-defmodule MnemosyneEcto.MaintenanceBackendTest do
+defmodule MnemosyneEcto.AtomicIngestionTest do
   use ExUnit.Case, async: false, parameterize: MnemosyneEcto.DataCase.repos()
 
   import Ecto.Query
@@ -11,8 +11,6 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
   alias Mnemosyne.Graph.Node.Semantic
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.IngestionReceipt
-  alias Mnemosyne.Maintenance
-  alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.Ingestion
   alias Mnemosyne.Trajectory
@@ -24,7 +22,7 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
   setup :set_mimic_global
   setup :verify_on_exit!
 
-  defmodule MergeLLM do
+  defmodule UnusedLLM do
     @moduledoc false
     @behaviour Mnemosyne.LLM
 
@@ -32,14 +30,7 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
     def chat(_messages, _opts), do: raise("unstructured LLM call")
 
     @impl true
-    def chat_structured(_messages, _schema, _opts) do
-      content = %{
-        merged_statement: "Feature flags gate releases",
-        relationship: "UPDATE_SAME_FACT"
-      }
-
-      {:ok, %Mnemosyne.LLM.Response{content: content, model: "test-llm", usage: %{}}}
-    end
+    def chat_structured(_, _, _), do: raise("unexpected model call")
   end
 
   defmodule FixedEmbedding do
@@ -56,24 +47,16 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
     end
   end
 
-  test "recall_increment_does_not_overwrite_merge", %{repo: repo} do
-    id = "access-merge-#{System.unique_integer([:positive, :monotonic])}"
+  test "concurrent recall increments leave the latest access timestamp", %{repo: repo} do
+    id = "access-#{System.unique_integer([:positive, :monotonic])}"
     {:ok, s} = Backend.init(repo: repo, tenant_id: id, repo_id: id)
     on_exit(fn -> Sandbox.unboxed_run(repo, fn -> purge(s) end) end)
     keep = "keep-#{id}"
     drop = "drop-#{id}"
-    decision = %{survivor: keep, loser: drop, label: "Feature Flag", aliases: ["Feature Flags"]}
 
-    item =
-      Sandbox.unboxed_run(repo, fn ->
-        assert {:ok, ^s} = Backend.apply_changeset(seed(keep, drop), s)
-        assert {:ok, items, ^s} = Backend.claim_work(:tags, 5, s)
-
-        assert {:ok, %{item: item}, ^s} =
-                 Backend.candidates(Enum.find(items, &(&1.id == keep)), [], s)
-
-        item
-      end)
+    Sandbox.unboxed_run(repo, fn ->
+      assert {:ok, ^s} = Backend.apply_changeset(seed(keep, drop), s)
+    end)
 
     stamps = [
       ~U[2030-01-01 00:00:00.000000Z],
@@ -82,33 +65,16 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
     ]
 
     accesses = Enum.map(stamps, fn at -> fn -> Backend.record_access([keep, drop], at, s) end end)
-    results = race(repo, [fn -> Backend.commit_merge(item, decision, s) end | accesses])
-    assert Enum.all?(results, &match?({:ok, ^s}, &1)), inspect(results)
+    results = race(repo, accesses)
+    assert Enum.all?(results, &match?({:ok, ^s}, &1))
 
     Sandbox.unboxed_run(repo, fn ->
-      assert {:ok, nil, ^s} = Backend.get_node(drop, s)
-      assert {:ok, %{^keep => meta} = stored, ^s} = Backend.get_metadata([keep, drop], s)
-      assert Map.keys(stored) == [keep]
-      # Survivor 2 + loser 3 + one per access; loser accesses before the merge also carry over.
-      assert meta.access_count in 8..11
+      assert {:ok, %{^keep => meta, ^drop => other}, ^s} = Backend.get_metadata([keep, drop], s)
+      assert {meta.access_count, other.access_count} == {5, 6}
       assert DateTime.compare(meta.last_accessed_at, ~U[2030-01-03 00:00:00Z]) == :eq
-      assert DateTime.compare(meta.created_at, ~U[2024-01-01 00:00:00Z]) == :eq
       assert meta.audience == @audience
-      assert meta.custom == %{"shared" => "keep", "kept" => 1, "dropped" => 2}
-      assert {meta.cumulative_reward, meta.reward_count} == {1.5, 2}
-
-      assert {:ok, [%{id: ^keep} = survivor], ^s} = Backend.claim_work(:tags, 5, s)
-      ghost = "ghost-#{id}"
-      assert {:ok, ^s} = Backend.record_access([keep, drop, ghost], ~U[2001-01-01 00:00:00Z], s)
-      assert {:ok, %{^keep => late} = stored, ^s} = Backend.get_metadata([keep, drop, ghost], s)
-      assert Map.keys(stored) == [keep]
-      assert late.access_count == meta.access_count + 1
-      assert late.last_accessed_at == meta.last_accessed_at
-      assert {late.custom, late.audience, late.reward_count} == {meta.custom, @audience, 2}
-
-      assert {:ok, ^s} = Backend.complete_work(survivor, s)
-      assert {:ok, ^s} = Backend.record_access([keep], ~U[2031-01-01 00:00:00Z], s)
-      assert {:ok, %{tags: 0, intents: 0, semantics: 0}, ^s} = Backend.pending(s)
+      assert meta.custom == %{"shared" => "keep", "kept" => 1}
+      assert {meta.cumulative_reward, meta.reward_count} == {1.0, 1}
     end)
   end
 
@@ -118,8 +84,8 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
 
     unique = System.unique_integer([:positive, :monotonic])
     ids = Map.new(~W(keep drop i1 i2 s1 s2)a, &{&1, "#{&1}-#{unique}"})
-    sup = :"mnemosyne_ecto_maintenance_#{unique}"
-    repo_id = "maintenance-#{unique}"
+    sup = :"mnemosyne_ecto_atomic_#{unique}"
+    repo_id = "atomic-#{unique}"
 
     opts = [
       supervisor: sup,
@@ -136,7 +102,7 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
 
     start_supervised!(
       {Mnemosyne.Supervisor,
-       name: sup, config: config(), llm: MergeLLM, embedding: FixedEmbedding},
+       name: sup, config: config(), llm: UnusedLLM, embedding: FixedEmbedding},
       id: sup
     )
 
@@ -149,7 +115,7 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
 
     trajectory = %Trajectory{
       source_id: "source-#{unique}",
-      goal: "Consolidate the release vocabulary",
+      goal: "Record release vocabulary",
       steps: [%{observation: "Flags gate releases", action: "Remember"}],
       audience: @audience
     }
@@ -164,24 +130,8 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
                do: :write
              )
 
-    assert MaintenanceBackend.execution(Backend) == :caller
-    assert {:ok, %{merged: 1}} = Maintenance.consolidate_tags(repo_id, opts)
-    assert {:ok, %{merged: 1}} = Maintenance.consolidate_intents(repo_id, opts)
-    assert {:ok, %{merged: 1}} = Maintenance.consolidate_semantics(repo_id, opts)
-    batches = drain()
-    assert scanned(batches) == []
-    assert Enum.any?(batches, &match?({_, _, %{source: "mnemosyne_maintenance_work"}}, &1))
-    assert Enum.uniq(for {event, pid, _} <- batches, do: {event, pid}) == [{query, self()}]
-
-    assert {:ok, %Tag{label: "feature flag", aliases: ["feature flags"]}} =
-             Mnemosyne.get_node(repo_id, ids.keep, opts)
-
-    assert {:ok, nil} = Mnemosyne.get_node(repo_id, ids.drop, opts)
     assert {:ok, %Intent{}} = Mnemosyne.get_node(repo_id, ids.i1, opts)
-    assert {:ok, nil} = Mnemosyne.get_node(repo_id, ids.i2, opts)
-
-    assert {:ok, [%Semantic{proposition: "Feature flags gate releases"}]} =
-             Mnemosyne.get_nodes_by_type(repo_id, [:semantic], opts)
+    assert {:ok, %Intent{}} = Mnemosyne.get_node(repo_id, ids.i2, opts)
   end
 
   @doc false
@@ -311,7 +261,7 @@ defmodule MnemosyneEcto.MaintenanceBackendTest do
 
   defp purge(s) do
     for table <-
-          ~W(maintenance_work tag_keys edges node_metadata ingestions nodes maintenance_backfill) do
+          ~W(tag_keys edges node_metadata ingestions nodes) do
       s.repo.delete_all(from r in "#{s.prefix}#{table}", where: r.tenant_id == ^s.tenant_id)
     end
   end
