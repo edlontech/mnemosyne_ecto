@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0-rc.1](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.7.0-rc.0...mnemosyne_ecto-v0.7.0-rc.1) (2026-12-15)
+
+
+### Features
+
+* **decay:** index deadlines and prune expired nodes in bounded batches ([4529d1e](https://github.com/edlontech/mnemosyne_ecto/commit/4529d1ec108fa63743b89f1cf281491aa1c36fb8))
+
 ## [0.7.0-rc.0](https://github.com/edlontech/mnemosyne_ecto/compare/mnemosyne_ecto-v0.6.0...mnemosyne_ecto-v0.7.0-rc.0) (2026-12-15)
 
 
