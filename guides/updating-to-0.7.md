@@ -8,6 +8,12 @@ V3 stores graph links as typed edges. **`mix ecto.migrate` creates the tables bu
 
 MnemosyneEcto 0.7 depends on `{:mnemosyne, "~> 0.12.0-rc.1"}` from Hex. If your application declares `:mnemosyne` directly, update its version requirement to match.
 
+### Existing V3 installations
+
+Check for the `mnemosyne_decay` table (substitute your prefix). If you already installed the typed-edge V3 schema **without** this table, stop traffic and back up first. In a new application migration, call `MnemosyneEcto.Migrations.V3.add_decay_index(prefix: "mnemosyne_")` in `up/0` for that prefix only. Repeating `Migrations.up(version: 3)` does not reapply V3. Do not call this helper for new installs or V2 upgrades, which already include it.
+
+The migration seeds one narrow deadline row per node without loading embeddings. Budget for this one-time table copy and index build. Existing rows get their deadlines on the first decay batches for their types. Each call checks up to 500 candidates under the graph write lock. `Mnemosyne.decay_nodes/2` now waits for completion. When it returns `{:ok, %{cursor: token}}` with a non-nil token, schedule another call with `cursor: token` and the same repo and scoring options. Stop at `cursor: nil`. Writes use the default policy; a different policy is reconciled in subsequent batches. No application scheduler is installed.
+
 For each database and prefix, check the installed schema version with the Ecto repo running:
 
 ```elixir

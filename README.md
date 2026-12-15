@@ -13,8 +13,6 @@ The active engine is resolved at runtime from `repo.__adapter__()`. Engine-speci
 
 ## Installation
 
-V3 requires `mnemosyne_ecto` 0.7, which pulls `{:mnemosyne, "~> 0.12.0-rc.1"}` from Hex. If you use 0.6, follow the [0.7 upgrade guide](guides/updating-to-0.7.md) before switching to V3.
-
 ```elixir
 def deps do
   [

@@ -78,6 +78,33 @@ defmodule MnemosyneEcto.AtomicIngestionTest do
     end)
   end
 
+  test "decay removes expired facts and newly orphaned tags, not unrelated orphans", %{repo: repo} do
+    owner = Sandbox.start_owner!(repo, shared: true)
+    on_exit(fn -> Sandbox.stop_owner(owner) end)
+    id = Ecto.UUID.generate()
+    ids = Map.new(~w(keep drop i1 i2 s1 s2)a, &{&1, "#{id}-#{&1}"})
+    {:ok, state} = Backend.init(repo: repo, tenant_id: id, repo_id: id)
+    assert {:ok, _} = Backend.apply_changeset(graph(ids), state)
+
+    assert {:ok, %{checked: 2, deleted_ids: deleted}, _} =
+             Mnemosyne.Pipeline.Decay.decay(
+               backend: {Backend, state},
+               config: config(),
+               threshold: 1.0
+             )
+
+    assert Enum.sort(deleted) == Enum.sort([ids.s1, ids.s2, ids.keep])
+
+    for id <- [ids.drop, ids.i1, ids.i2] do
+      assert {:ok, %{id: ^id}, _} = Backend.get_node(id, state)
+    end
+
+    assert {:ok, metadata, _} = Backend.get_metadata(deleted, state)
+    assert metadata == %{}
+    assert MnemosyneEcto.TagKeys.owners(["Feature Flag"], nil, state) == %{}
+    assert Map.values(MnemosyneEcto.TagKeys.owners(["Feature Flags"], nil, state)) == [ids.drop]
+  end
+
   test "supported_backend_skips_full_graph_view", %{repo: repo} do
     owner = Sandbox.start_owner!(repo, shared: true)
     on_exit(fn -> Sandbox.stop_owner(owner) end)

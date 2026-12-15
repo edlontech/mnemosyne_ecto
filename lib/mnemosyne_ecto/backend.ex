@@ -69,6 +69,8 @@ defmodule MnemosyneEcto.Backend do
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias MnemosyneEcto.Adapter
   alias MnemosyneEcto.Audience
+
+  alias MnemosyneEcto.DecayIndex
   alias MnemosyneEcto.Edges
   alias MnemosyneEcto.GraphTransaction
   alias MnemosyneEcto.IngestionSerializer
@@ -125,6 +127,7 @@ defmodule MnemosyneEcto.Backend do
             ]
 
         state.repo.update_all(query, [])
+        DecayIndex.refresh(ids, state)
         {:ok, state}
       end)
 
@@ -243,6 +246,22 @@ defmodule MnemosyneEcto.Backend do
 
       {result, %{nodes_inserted: length(changeset.additions)}}
     end)
+  end
+
+  @impl true
+  def decay_batch(request, state) do
+    case GraphTransaction.run(state, fn -> DecayIndex.prune(request, state, &remove_nodes/2) end) do
+      {:ok, stats} -> {:ok, stats, state}
+      {:error, reason} -> {:error, storage_error(:decay_batch, reason)}
+    end
+  end
+
+  defp remove_nodes([], _state), do: :ok
+
+  defp remove_nodes(ids, state) do
+    check!(TagKeys.reassign(ids, state), state)
+    delete_metadata_for_ids(ids, state)
+    delete_nodes_by_ids(ids, state)
   end
 
   @impl true
@@ -466,6 +485,7 @@ defmodule MnemosyneEcto.Backend do
     GraphTransaction.run(state, fn ->
       changed = audience_changes(entries, state)
       write.()
+      DecayIndex.refresh(Map.keys(entries), state)
       reindex(changed, state)
       {:ok, state}
     end)
@@ -651,6 +671,7 @@ defmodule MnemosyneEcto.Backend do
     insert_nodes(changed_rows, state)
     check!(Edges.apply_changeset(changeset, state), state)
     upsert_metadata(changeset.metadata, state)
+    DecayIndex.refresh(Enum.uniq(nodes ++ Map.keys(changeset.metadata)), state)
     reindex(nodes, state)
   end
 

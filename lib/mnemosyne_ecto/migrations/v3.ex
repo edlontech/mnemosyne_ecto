@@ -59,6 +59,36 @@ defmodule MnemosyneEcto.Migrations.V3 do
              where: "kind = 'owner'"
            )
 
+    add_decay_index(opts)
+  end
+
+  @doc "Adds indexed deadlines to an existing pre-decay V3 install, seeding older nodes for bounded rechecks."
+  @spec add_decay_index(keyword()) :: :ok
+  def add_decay_index(opts) do
+    prefix = prefix!(opts)
+
+    execute """
+    CREATE TABLE "#{prefix}decay" (
+      tenant_id TEXT NOT NULL,
+      repo_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      policy TEXT NOT NULL,
+      decay_at BIGINT NOT NULL,
+      PRIMARY KEY (tenant_id, repo_id, node_id),
+      #{node_reference(prefix, "node_id")}
+    )
+    """
+
+    execute """
+    INSERT INTO "#{prefix}decay" (tenant_id, repo_id, node_id, type, policy, decay_at)
+    SELECT tenant_id, repo_id, id, type, '', 0 FROM "#{prefix}nodes"
+    """
+
+    create index("#{prefix}decay", [:tenant_id, :repo_id, :type, :policy, :decay_at, :node_id],
+             name: "#{prefix}decay_due_index"
+           )
+
     :ok
   end
 
@@ -79,6 +109,7 @@ defmodule MnemosyneEcto.Migrations.V3 do
               "Restore a backup or use a verified reverse export."
     end
 
+    drop_if_exists table("#{prefix}decay")
     drop table("#{prefix}tag_keys")
     drop table("#{prefix}edges")
     drop index(nodes, [:tenant_id, :repo_id, :id], name: "#{prefix}nodes_scope_index")
