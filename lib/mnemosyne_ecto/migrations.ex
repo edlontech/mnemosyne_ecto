@@ -33,7 +33,8 @@ defmodule MnemosyneEcto.Migrations do
   counts, receipts and readiness before starting V3 writers. Empty new scopes
   need no backfill. Once any scope is live, V3 refuses schema-only rollback:
   the JSON links are stale. Restore a backup plus replay or use a verified
-  reverse export instead. See the README for the full procedure.
+  reverse export instead. See [Updating to 0.7](updating-to-0-7.html)
+  for the full procedure.
 
   ## Upgrading V1
 

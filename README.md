@@ -1,7 +1,5 @@
 # MnemosyneEcto
 
-> **Unreleased V3 branch.** The current Hex pair below does not include incremental maintenance. Core 0.11.0 lacks `Mnemosyne.MaintenanceBackend`. Do not deploy this branch with that dependency or run the V3 migration until compatible versions are available.
-
 Database-agnostic Ecto backend for [Mnemosyne](https://github.com/edlontech/mnemosyne), the task-agnostic agentic memory library.
 
 This library implements the `Mnemosyne.GraphBackend` behaviour and runs on either of two vector-capable engines. Configure your `Ecto.Repo` to choose the engine:
@@ -68,7 +66,7 @@ config :my_app, MyApp.Repo,
 
 ### 1. Create a migration
 
-For a **fresh V3 install**, create one migration and run `mix ecto.migrate`. Match the embedding dimensions to your model. An empty scope needs no backfill; its first graph write records readiness. For a populated database, follow the upgrade procedure below instead.
+For a **fresh install**, create one migration and run `mix ecto.migrate`.
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddMnemosyne do
@@ -92,54 +90,6 @@ end
 | `:ivfflat_lists` | pgvector default | **PostgreSQL only**: number of inverted lists for IVFFlat |
 
 > SQLite uses a brute-force `vec_distance_cosine` scan that honors tenant, repository, and type SQL filters. PostgreSQL-only index options are ignored for SQLite repos.
-
-### Upgrading populated V2 stores
-
-1. Inventory every database and table prefix. Pause **all writers**, including recall access accounting, jobs, maintenance, imports, and old application instances. Keep traffic off these scopes until verification. Take a consistent backup and test restoration. Save per-scope node and metadata counts, ingestion receipts and the list of `(tenant_id, repo_id)` pairs. Include scopes known only to your application or receipts.
-2. Add a new application migration per prefix, leaving the V2 migration intact. Use the same prefix everywhere. Run `mix ecto.migrate` with the new code and workers disabled. The migration creates the schema and records incomplete scopes. It does not convert the graph.
-
-```elixir
-defmodule MyApp.Repo.Migrations.UpgradeMemory do
-  use Ecto.Migration
-
-  def up, do: MnemosyneEcto.Migrations.up(version: 3, prefix: "mnemosyne_")
-  def down, do: MnemosyneEcto.Migrations.down(version: 3, prefix: "mnemosyne_")
-end
-```
-
-3. Enumerate scopes for each prefix. Compare against the inventory and investigate missing markers for populated scopes. For the default prefix:
-
-```sql
-SELECT tenant_id, repo_id FROM mnemosyne_nodes
-UNION SELECT tenant_id, repo_id FROM mnemosyne_ingestions;
-
-SELECT tenant_id, repo_id, phase, ready FROM mnemosyne_maintenance_backfill;
-```
-
-4. From a maintenance process with the Ecto repo running, call `step/1` repeatedly for **each** scope. Do not wrap the loop in an outer transaction. Each call commits a page with its opaque checkpoint. Rerun with the same scope after interruption. The process reads V2 links, builds typed edges and tag keys, seeds pending work, verifies both directions of adjacency and the inventory, then activates the scope. Duplicate tags are retained with one exact owner.
-
-```elixir
-defmodule MyApp.MemoryCutover do
-  def run(opts) do
-    case MnemosyneEcto.Backfill.step(opts) do
-      {:ok, :more} -> run(opts)
-      {:ok, :ready} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
-end
-
-opts = [repo: MyApp.Repo, prefix: "mnemosyne_", tenant_id: "org-123",
-        repo_id: "my-project", batch_size: 100]
-:ok = MyApp.MemoryCutover.run(opts)
-{:ok, state} = MnemosyneEcto.Backend.init(opts)
-true = MnemosyneEcto.Backfill.ready?(state)
-```
-
-5. On error, keep writers stopped. For `:invalid_edge`, inspect both source endpoints, edge type, reciprocal links, scope and audience. Correct the source from trusted records before retrying. For `:edge_mismatch`, reconcile the reported missing or unexpected edge against the backup. For `:source_changed` or `:missing_checkpoint`, investigate the inventory and restore a known-good source if needed. Never force readiness, edit the cursor, or discard duplicates to pass verification.
-6. Compare saved counts and exact receipts, check readiness for every scope, then start **only V3** application instances and resume workers. Old JSON links are no longer maintained. Before activation, `down(version: 3)` can undo the upgrade if no scope is live. Once activated, restore a backup plus replay or use a verified reverse export. **A schema-only downgrade cannot restore the graph.**
-
-Development databases that ran an earlier draft of V3 with revisions on `nodes` need a fresh test store or an explicit conversion. Rerunning the same migration version is a no-op.
 
 ### 2. Configure the backend
 

@@ -93,9 +93,13 @@ defmodule MnemosyneEcto.MixProject do
       source_url: "https://github.com/edlontech/mnemosyne_ecto",
       extras: [
         {"README.md", title: "Overview"},
+        {"guides/updating-to-0.7.md", title: "Updating to 0.7"},
         {"LICENSE", title: "License"}
       ],
       groups_for_extras: [
+        "Updating versions": [
+          "guides/updating-to-0.7.md"
+        ],
         About: [
           "LICENSE"
         ]
