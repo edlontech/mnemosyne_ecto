@@ -18,6 +18,7 @@ defmodule MnemosyneEcto.Maintenance.Merge do
   @types %{tags: "tag", intents: "intent", semantics: "semantic"}
   @fields %{tags: [:label, :aliases], intents: [:description], semantics: [:proposition]}
 
+  @doc "Merges the losing node into the survivor atomically, returning `{:error, :stale}` if the decision no longer applies."
   @spec commit_merge(MaintenanceBackend.item(), MaintenanceBackend.decision(), map()) ::
           MaintenanceBackend.write()
   def commit_merge(item, %{survivor: keep, loser: drop} = decision, state) do

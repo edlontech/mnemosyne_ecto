@@ -80,7 +80,10 @@ if Code.ensure_loaded?(Pgvector) do
     end
 
     @impl true
-    def embedding_column_type(dimensions), do: :"vector(#{dimensions})"
+    # Ecto requires a type atom. The dimension is fixed by the migration, not request data.
+    # sobelow_skip ["DOS.BinToAtom"]
+    def embedding_column_type(dimensions) when is_integer(dimensions) and dimensions > 0,
+      do: :"vector(#{dimensions})"
 
     @impl true
     def timestamp_column_type, do: :timestamptz

@@ -8,6 +8,7 @@ defmodule MnemosyneEcto.Maintenance.Invalidation do
   alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.Queries.NodeQueries
 
+  @doc "Queues maintenance for affected tags and semantic nodes, and only the intents that changed."
   @spec changed([String.t()], map()) :: {:ok, map()} | {:error, term()}
   def changed([], state), do: {:ok, state}
 

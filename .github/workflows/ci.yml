@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - rc
   pull_request:
     branches:
       - main
+      - rc
 
 permissions:
   contents: read
