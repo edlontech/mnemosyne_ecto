@@ -1,5 +1,7 @@
 import Config
 
+config :logger, level: :warning
+
 config :mnemosyne_ecto, MnemosyneEcto.TestRepo.Postgres,
   username: System.get_env("POSTGRES_USER", "postgres"),
   password: System.get_env("POSTGRES_PASSWORD", "postgres"),
