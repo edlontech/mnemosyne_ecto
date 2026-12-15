@@ -2,15 +2,9 @@ defmodule MnemosyneEcto.Migrations.V3 do
   @moduledoc false
   use Ecto.Migration
 
-  import Ecto.Query, only: [from: 2]
-
   @doc """
-  Adds scoped node identity and revisions, typed edges, lexical tag keys, pending
-  maintenance work and per-scope backfill progress.
-
-  Purely additive: legacy JSON links, metadata and ingestion records are left
-  untouched. Every scope that already holds nodes gets one incomplete backfill
-  row (`phase: "edges"`, no cursor, not ready); scopes without nodes have no row.
+  Adds scoped node identity, typed edges and exact tag keys. Legacy links,
+  metadata and receipts are preserved.
   Composite foreign keys and checks are written as raw DDL because SQLite cannot
   add them after table creation and `ecto_sqlite3` only supports two-column
   composite references.
@@ -22,19 +16,6 @@ defmodule MnemosyneEcto.Migrations.V3 do
     sql = sql_types(repo().__adapter__())
 
     create unique_index(nodes, [:tenant_id, :repo_id, :id], name: "#{prefix}nodes_scope_index")
-
-    # Keep high-fanout revision writes off rows indexed by pgvector.
-    execute """
-    CREATE TABLE "#{prefix}node_maintenance" (
-      tenant_id TEXT NOT NULL,
-      repo_id TEXT NOT NULL,
-      node_id TEXT NOT NULL,
-      revision #{sql.integer} NOT NULL DEFAULT 0,
-      negative_digest #{sql.binary},
-      PRIMARY KEY (tenant_id, repo_id, node_id),
-      #{node_reference(prefix, "node_id")}
-    )
-    """
 
     execute """
     CREATE TABLE "#{prefix}edges" (
@@ -78,41 +59,35 @@ defmodule MnemosyneEcto.Migrations.V3 do
              where: "kind = 'owner'"
            )
 
+    add_decay_index(opts)
+  end
+
+  @doc "Adds indexed deadlines to an existing pre-decay V3 install, seeding older nodes for bounded rechecks."
+  @spec add_decay_index(keyword()) :: :ok
+  def add_decay_index(opts) do
+    prefix = prefix!(opts)
+
     execute """
-    CREATE TABLE "#{prefix}maintenance_work" (
+    CREATE TABLE "#{prefix}decay" (
       tenant_id TEXT NOT NULL,
       repo_id TEXT NOT NULL,
       node_id TEXT NOT NULL,
-      operation TEXT NOT NULL,
-      revision #{sql.integer} NOT NULL,
-      available_at #{sql.timestamp} NOT NULL,
-      leased_until #{sql.timestamp},
-      lease_token #{sql.binary},
-      PRIMARY KEY (tenant_id, repo_id, node_id, operation),
-      CONSTRAINT "#{prefix}maintenance_work_operation_check"
-        CHECK (operation IN ('tags', 'intents', 'semantics')),
+      type TEXT NOT NULL,
+      policy TEXT NOT NULL,
+      decay_at BIGINT NOT NULL,
+      PRIMARY KEY (tenant_id, repo_id, node_id),
       #{node_reference(prefix, "node_id")}
     )
     """
 
-    create index(
-             "#{prefix}maintenance_work",
-             [:tenant_id, :repo_id, :operation, :available_at, :node_id],
-             name: "#{prefix}maintenance_work_claim_index"
-           )
-
-    create table("#{prefix}maintenance_backfill", primary_key: false) do
-      add :tenant_id, :text, null: false, primary_key: true
-      add :repo_id, :text, null: false, primary_key: true
-      add :phase, :text, null: false
-      add :cursor, :text
-      add :ready, :boolean, null: false, default: false
-    end
-
     execute """
-    INSERT INTO "#{prefix}maintenance_backfill" (tenant_id, repo_id, phase, ready)
-    SELECT DISTINCT tenant_id, repo_id, 'edges', FALSE FROM "#{nodes}"
+    INSERT INTO "#{prefix}decay" (tenant_id, repo_id, node_id, type, policy, decay_at)
+    SELECT tenant_id, repo_id, id, type, '', 0 FROM "#{prefix}nodes"
     """
+
+    create index("#{prefix}decay", [:tenant_id, :repo_id, :type, :policy, :decay_at, :node_id],
+             name: "#{prefix}decay_due_index"
+           )
 
     :ok
   end
@@ -120,50 +95,26 @@ defmodule MnemosyneEcto.Migrations.V3 do
   @doc """
   Drops every V3 structure, restoring the V2 schema. Legacy JSON is untouched.
 
-  Raises `Ecto.MigrationError` once V3 storage is live, meaning a backfill scope
-  was activated or nodes exist in a scope V3 never seeded (written after V3).
-  Their adjacency lives only in V3 tables, so a schema-only rollback would lose it.
+  Raises `Ecto.MigrationError` for a populated graph. V3 writes do not update
+  the legacy JSON, so a schema-only downgrade could discard edges.
   """
   @spec down(keyword()) :: :ok
   def down(opts) do
     prefix = prefix!(opts)
     nodes = "#{prefix}nodes"
 
-    refuse_live_storage!(prefix)
+    if repo().exists?(nodes) do
+      raise Ecto.MigrationError,
+            "refusing to roll back V3 for prefix #{inspect(prefix)}: graph contains nodes. " <>
+              "Restore a backup or use a verified reverse export."
+    end
 
-    drop table("#{prefix}maintenance_backfill")
-    drop table("#{prefix}maintenance_work")
+    drop_if_exists table("#{prefix}decay")
     drop table("#{prefix}tag_keys")
     drop table("#{prefix}edges")
-    drop table("#{prefix}node_maintenance")
     drop index(nodes, [:tenant_id, :repo_id, :id], name: "#{prefix}nodes_scope_index")
 
     :ok
-  end
-
-  defp refuse_live_storage!(prefix) do
-    backfill = "#{prefix}maintenance_backfill"
-    activated = from b in backfill, where: b.ready == type(^true, :boolean)
-
-    unseeded =
-      from(n in "#{prefix}nodes",
-        as: :node,
-        where:
-          not exists(
-            from(b in backfill,
-              where: b.tenant_id == parent_as(:node).tenant_id,
-              where: b.repo_id == parent_as(:node).repo_id,
-              select: 1
-            )
-          )
-      )
-
-    if repo().exists?(activated) or repo().exists?(unseeded) do
-      raise Ecto.MigrationError,
-            "refusing to roll back V3 for prefix #{inspect(prefix)}: graph storage is live " <>
-              "(an activated backfill scope or nodes written after V3). Restore a backup " <>
-              "or a verified reverse export instead of a schema-only rollback."
-    end
   end
 
   defp prefix!(opts) do
@@ -186,12 +137,10 @@ defmodule MnemosyneEcto.Migrations.V3 do
   # Canonical endpoints compare in byte order; PostgreSQL needs the C collation for that.
   defp sql_types(Ecto.Adapters.Postgres),
     do: %{
-      integer: "bigint",
       binary: "bytea",
-      timestamp: "timestamptz",
       byte_order: ~S( COLLATE "C")
     }
 
   defp sql_types(Ecto.Adapters.SQLite3),
-    do: %{integer: "INTEGER", binary: "BLOB", timestamp: "TEXT", byte_order: ""}
+    do: %{binary: "BLOB", byte_order: ""}
 end

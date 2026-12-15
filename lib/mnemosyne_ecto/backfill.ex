@@ -1,40 +1,37 @@
 defmodule MnemosyneEcto.Backfill do
   @moduledoc """
   Resumable V2 to V3 data migration. Stop all writers before the V3 migration
-  and keep them stopped until each scope returns `{:ok, :ready}`.
+  and keep them stopped until each scope returns `{:ok, :done}`.
   """
 
   import Ecto.Query
 
   alias MnemosyneEcto.Adapter
-  alias MnemosyneEcto.Maintenance.Work
+  alias MnemosyneEcto.GraphTransaction
   alias MnemosyneEcto.Queries.NodeQueries
   alias MnemosyneEcto.TagKeys
 
-  @phases ~W(edges keys work verify)
-  @subjects [tags: "tag", intents: "intent", semantics: "semantic"]
-
-  @doc "True for activated scopes and empty scopes without a checkpoint."
-  @spec ready?(map()) :: boolean()
-  def ready?(state) do
-    case state.repo.one(select(progress(state), [p], type(p.ready, :boolean))) do
-      nil -> not state.repo.exists?(NodeQueries.scoped(state))
-      ready -> ready
+  @doc "Runs `step/1` synchronously, committing one page at a time."
+  @spec run(keyword()) :: :ok | {:error, term()}
+  def run(opts) do
+    case step(opts) do
+      {:ok, :done} -> :ok
+      {:ok, {:more, cursor}} -> run(Keyword.put(opts, :cursor, cursor))
+      {:error, _} = error -> error
     end
   end
 
   @doc """
   Runs one transactional page. Pass `:repo`, `:repo_id`, `:tenant_id` (default
   `"default"`), `:prefix` (default `"mnemosyne_"`) and `:batch_size` (default 100).
-  Repeat on `{:ok, :more}`. Correct reported errors before retrying.
+  On `{:ok, {:more, cursor}}`, pass the returned JSON string as `:cursor` on the next call.
+  Only use trusted cursors. Retry committed pages only while traffic is stopped.
 
-  A populated scope without V3's migration marker returns `:missing_checkpoint`;
-  it cannot safely be assumed to contain legacy data. The cursor is opaque.
-  A changed receipt or node/metadata inventory returns `:source_changed`.
-  This and `{:edge_mismatch, details}` rewind verification only, so repairs
-  to either endpoint are checked without reseeding completed work.
+  After `:source_changed` or `{:edge_mismatch, details}`, restore the source
+  from trusted records and restart without a cursor to verify both endpoints.
   """
-  @spec step(keyword()) :: {:ok, :more | :ready} | {:error, term()}
+  @spec step(keyword()) :: {:ok, {:more, String.t()} | :done} | {:error, term()}
+
   def step(opts) do
     prefix = Keyword.get(opts, :prefix, "mnemosyne_")
     tenant_id = Keyword.get(opts, :tenant_id, "default")
@@ -51,7 +48,7 @@ defmodule MnemosyneEcto.Backfill do
         repo_id: repo_id
       }
 
-      transact(state, size)
+      GraphTransaction.run(state, fn -> advance(state, size, opts[:cursor]) end)
     else
       {:error, :invalid_options}
     end
@@ -63,54 +60,37 @@ defmodule MnemosyneEcto.Backfill do
       is_binary(prefix) and prefix =~ ~r/\A[A-Za-z0-9_]*\z/
   end
 
-  defp transact(state, size) do
-    case Work.transaction(state, fn -> advance(state, size) end) do
-      {:ok, {:rewound, reason}} -> {:error, reason}
-      result -> result
-    end
-  end
+  defp advance(state, size, nil), do: receipts(state, "edges", size, nil, "", nil)
 
-  defp advance(state, size) do
-    query = select(progress(state), [p], {p.phase, p.cursor, type(p.ready, :boolean)})
+  defp advance(state, size, cursor) when is_binary(cursor) do
+    scope = [state.prefix, state.tenant_id, state.repo_id]
 
-    case state.repo.one(Work.lock_for(query, state, :update)) do
-      nil ->
-        if state.repo.exists?(NodeQueries.scoped(state)),
-          do: {:error, :missing_checkpoint},
-          else: {:ok, :ready}
-
-      {_, _, true} ->
-        {:ok, :ready}
-
-      {"edges", nil, false} ->
-        receipts(state, "edges", size, nil, "", nil)
-
-      {phase, cursor, false} when phase in @phases and is_binary(cursor) ->
-        resume(state, phase, size, cursor)
-
-      _ ->
-        {:error, :invalid_checkpoint}
-    end
-  end
-
-  # The cursor carries a streaming fingerprint, not a list of IDs or receipts.
-  defp resume(state, phase, size, cursor) do
-    with {:ok, [kind, last, digest, expected]} <- JSON.decode(cursor),
+    with {:ok, [^scope, phase, kind, last, digest, expected]} <- JSON.decode(cursor),
+         true <- kind == "nodes" or (kind == "receipts" and phase != "keys"),
          true <- is_nil(last) or is_binary(last),
-         true <- is_binary(digest) and (phase == "edges" or is_binary(expected)) do
+         true <- valid_digests?(phase, digest, expected) do
       case kind do
-        "receipts" when phase in ["edges", "verify"] ->
-          receipts(state, phase, size, last, digest, expected)
-
-        "nodes" ->
-          page(state, phase, size, last, digest, expected)
-
-        _ ->
-          {:error, :invalid_checkpoint}
+        "receipts" -> receipts(state, phase, size, last, digest, expected)
+        "nodes" -> page(state, phase, size, last, digest, expected)
       end
     else
-      _ -> {:error, :invalid_checkpoint}
+      _ -> {:error, :invalid_cursor}
     end
+  end
+
+  defp advance(_state, _size, _cursor), do: {:error, :invalid_cursor}
+
+  defp valid_digests?("edges", <<_::binary-size(64)>>, nil), do: true
+  defp valid_digests?("keys", "", <<_::binary-size(64)>>), do: true
+
+  defp valid_digests?("verify", digest, <<_::binary-size(64)>>),
+    do: is_binary(digest) and byte_size(digest) in [0, 64]
+
+  defp valid_digests?(_, _, _), do: false
+
+  defp more(state, phase, fields) do
+    scope = [state.prefix, state.tenant_id, state.repo_id]
+    {:ok, {:more, JSON.encode!([scope, phase | fields])}}
   end
 
   defp receipts(state, phase, size, last, digest, expected) do
@@ -131,7 +111,7 @@ defmodule MnemosyneEcto.Backfill do
 
       rows ->
         last = elem(List.last(rows), 0)
-        checkpoint(state, phase, ["receipts", last, fingerprint(rows, digest), expected])
+        more(state, phase, ["receipts", last, fingerprint(rows, digest), expected])
     end
   end
 
@@ -157,10 +137,8 @@ defmodule MnemosyneEcto.Backfill do
       {last, _} ->
         digest = if phase in ["edges", "verify"], do: fingerprint(rows, digest), else: digest
 
-        case process(state, phase, where(nodes, [n], n.id <= ^last)) do
-          :ok -> checkpoint(state, phase, ["nodes", last, digest, expected])
-          {:error, reason} when phase == "verify" -> rewind(state, expected, reason)
-          error -> error
+        with :ok <- process(state, phase, where(nodes, [n], n.id <= ^last)) do
+          more(state, phase, ["nodes", last, digest, expected])
         end
     end
   end
@@ -174,50 +152,21 @@ defmodule MnemosyneEcto.Backfill do
 
   defp inventory(query, _, _), do: select(query, [n], {n.id, nil})
 
+  defp finish(_state, "edges", "", _), do: {:ok, :done}
+
   defp finish(state, "edges", digest, _),
-    do: checkpoint(state, "keys", ["nodes", nil, "", digest])
+    do: more(state, "keys", ["nodes", nil, "", digest])
 
   defp finish(state, "keys", _, expected),
-    do: checkpoint(state, "work", ["nodes", nil, "", expected])
+    do: more(state, "verify", ["receipts", nil, "", expected])
 
-  defp finish(state, "work", _, expected),
-    do: checkpoint(state, "verify", ["receipts", nil, "", expected])
-
-  defp finish(state, "verify", digest, digest), do: checkpoint(state, "done", nil)
-
-  defp finish(state, "verify", _, expected), do: rewind(state, expected, :source_changed)
-
-  defp rewind(state, expected, reason) do
-    checkpoint(state, "verify", ["receipts", nil, "", expected], {:rewound, reason})
-  end
-
-  defp checkpoint(state, phase, cursor, status \\ :more) do
-    cursor = cursor && JSON.encode!(cursor)
-    ready = phase == "done"
-
-    query =
-      from p in progress(state),
-        update: [set: [phase: ^phase, cursor: ^cursor, ready: type(^ready, :boolean)]]
-
-    {1, _} = state.repo.update_all(query, [])
-    if ready, do: {:ok, :ready}, else: {:ok, status}
-  end
+  defp finish(_state, "verify", digest, digest), do: {:ok, :done}
+  defp finish(_state, "verify", _, _), do: {:error, :source_changed}
 
   defp process(state, "keys", nodes) do
     rows = state.repo.all(from n in nodes, where: n.type == "tag", select: {n.id, n.data})
     tags = for {id, data} <- rows, do: %{id: id, label: data["label"], aliases: data["aliases"]}
     with {:ok, _} <- TagKeys.index(tags, state), do: :ok
-  end
-
-  defp process(state, "work", nodes) do
-    Enum.reduce_while(@subjects, :ok, fn {op, type}, _ ->
-      subjects = from n in nodes, where: n.type == ^type, select: n.id
-
-      case Work.touch(op, subjects, state) do
-        {:ok, _} -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
   end
 
   defp process(state, phase, nodes) do
@@ -342,10 +291,5 @@ defmodule MnemosyneEcto.Backfill do
       [] -> :ok
       [row] -> {:error, {:edge_mismatch, row}}
     end
-  end
-
-  defp progress(state) do
-    from p in "#{state.prefix}maintenance_backfill",
-      where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id
   end
 end

@@ -2,7 +2,6 @@ defmodule MnemosyneEcto.BackfillTest do
   use MnemosyneEcto.DataCase, async: false, parameterize: MnemosyneEcto.DataCase.repos()
 
   alias MnemosyneEcto.Backfill
-  alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.Migrations
   alias MnemosyneEcto.Schema.Ingestion
   alias MnemosyneEcto.TagKeys
@@ -30,20 +29,9 @@ defmodule MnemosyneEcto.BackfillTest do
     end
   end
 
-  test "only empty or explicitly activated scopes are ready", %{state: state, repo: repo} do
-    assert Backfill.ready?(state)
-    assert Backfill.step(opts(state)) === {:ok, :ready}
-    insert_node(state, id: "legacy")
-    refute Backfill.ready?(state)
-    assert {:error, :missing_checkpoint} = Backfill.step(opts(state))
-    assert Backfill.ready?(%{state | tenant_id: "other"})
-    assert Backfill.ready?(%{state | repo_id: "other"})
-
-    repo.insert_all("mnemosyne_maintenance_backfill", [
-      %{tenant_id: "t1", repo_id: "r1", phase: "edges"}
-    ])
-
-    refute Backfill.ready?(state)
+  test "fresh scopes need no work", %{state: state} do
+    assert Backfill.step(opts(state)) == {:ok, :done}
+    assert Backfill.run(opts(state)) == :ok
     assert {:error, :invalid_options} = Backfill.step(opts(state, 0))
     assert {:error, :invalid_options} = Backfill.step(opts(%{state | prefix: "bad\""}))
   end
@@ -64,45 +52,35 @@ defmodule MnemosyneEcto.BackfillTest do
     legacy(repo, "b", "semantic", %{"unknown" => ["j"]}, repo_id: "r2")
     legacy(repo, "c", "semantic", %{}, tenant_id: "t2")
     migrate(repo, 2, Upgrade)
-    refute Backfill.ready?(state)
 
-    for {phase, table} <- [{"edges", "edges"}, {"keys", "tag_keys"}, {"work", "maintenance_work"}] do
-      assert {^phase, _} = checkpoint(repo)
-      assert repo.aggregate("copy_#{table}", :count) == 0
-      advance_phase(state, phase)
-      assert repo.aggregate("copy_#{table}", :count) > 0
-      refute Backfill.ready?(state)
-    end
+    assert {:ok, {:more, cursor}} = Backfill.step(opts(state))
+    assert {:ok, _} = JSON.decode(cursor)
+
+    assert {:error, :invalid_cursor} =
+             Backfill.step([cursor: cursor] ++ opts(%{state | repo_id: "r2"}))
+
+    assert {:error, :invalid_cursor} = Backfill.step([cursor: cursor <> "!"] ++ opts(state))
+
+    final =
+      Enum.reduce_while(1..30, cursor, fn _, previous ->
+        args = [cursor: previous] ++ opts(state, 2)
+        result = Backfill.step(args)
+        assert Backfill.step(args) == result
+
+        case result do
+          {:ok, {:more, next}} -> {:cont, JSON.decode!(JSON.encode!(next))}
+          {:ok, :done} -> {:halt, :done}
+        end
+      end)
+
+    assert final == :done
 
     assert repo.all(from e in "copy_edges", select: {e.node_a, e.node_b, e.type}) == [
              {"A", "z", "membership"}
            ]
 
     assert TagKeys.owners(["Elixir"], nil, state) === %{"elixir" => "z"}
-    assert Work.pending(state) === {:ok, %{tags: 1, intents: 1, semantics: 1}, state}
-    assert {"verify", _} = checkpoint(repo)
-    assert run(state) === {:ok, :ready}
-    assert Backfill.ready?(state)
-    refute Backfill.ready?(%{state | repo_id: "r2"})
-    refute Backfill.ready?(%{state | tenant_id: "t2"})
-    assert {"done", nil} = checkpoint(repo)
-
-    case Work.claim_work(:tags, 1, state) do
-      {:ok, [%{id: "z"} = item], ^state} ->
-        assert Work.complete_work(item, state) === {:ok, state}
-
-      other ->
-        flunk("expected one seeded tag, got: #{inspect(other)}")
-    end
-
-    assert Backfill.step(opts(state)) === {:ok, :ready}
-    assert Work.pending(state) === {:ok, %{tags: 0, intents: 1, semantics: 1}, state}
-
-    assert repo.all(
-             from n in "copy_node_maintenance",
-               order_by: n.node_id,
-               select: {n.node_id, n.revision}
-           ) == [{"A", 1}, {"j", 1}, {"z", 1}]
+    assert :ok = Backfill.run(opts(state))
   end
 
   test "resume_duplicate_labels_and_invalid_edges", %{state: state, repo: repo} do
@@ -118,8 +96,7 @@ defmodule MnemosyneEcto.BackfillTest do
     insert_node_metadata(state, node_id: "f", audience: audience)
     insert_node_metadata(state, node_id: "a", custom: %{"key" => "value"})
     migrate(repo, 2, Upgrade)
-    assert Backfill.step(opts(state, 2)) === {:ok, :more}
-    saved = checkpoint(repo)
+    assert {:ok, {:more, saved}} = Backfill.step(opts(state, 2))
 
     for {type, dst, reason} <- [
           {"membership", "a", "asymmetric"},
@@ -131,16 +108,17 @@ defmodule MnemosyneEcto.BackfillTest do
           {"invalid", "a", "invalid_type"}
         ] do
       links(repo, "c", %{type => [dst]})
-      assert {:error, {:invalid_edge, ^reason, "c", ^type, ^dst}} = Backfill.step(opts(state))
-      assert checkpoint(repo) == saved
-      refute Backfill.ready?(state)
+
+      assert {:error, {:invalid_edge, ^reason, "c", ^type, ^dst}} =
+               Backfill.step([cursor: saved] ++ opts(state))
+
       assert repo.aggregate("copy_edges", :count) == 0
     end
 
     links(repo, "a", %{"membership" => ["c"]})
     links(repo, "c", %{"membership" => ["a"]})
     links(repo, "f", %{})
-    assert run(state) === {:ok, :ready}
+    assert :ok = Backfill.run([cursor: saved] ++ opts(state))
     assert repo.aggregate("copy_nodes", :count) == 6
     assert repo.aggregate("copy_node_metadata", :count) == 2
 
@@ -158,7 +136,7 @@ defmodule MnemosyneEcto.BackfillTest do
            ]
   end
 
-  test "receipt and metadata drift block activation until restored", %{state: state, repo: repo} do
+  test "verification detects receipt and metadata drift", %{state: state, repo: repo} do
     state = %{state | prefix: "copy_"}
     migrate(repo, 1, Install)
     legacy(repo, "fact", "semantic", %{})
@@ -182,23 +160,22 @@ defmodule MnemosyneEcto.BackfillTest do
 
     before = repo.all(from i in receipts, order_by: i.source_id)
     migrate(repo, 2, Upgrade)
-    assert Backfill.step(opts(state)) === {:ok, :more}
-    assert Backfill.step(opts(state)) === {:ok, :more}
+    assert {:ok, {:more, cursor}} = Backfill.step(opts(state))
+    assert {:ok, {:more, cursor}} = Backfill.step([cursor: cursor] ++ opts(state))
     row = from i in receipts, where: i.source_id == "a"
     repo.update_all(row, set: [node_ids: ["fact", "historical"]])
-    assert {:error, :source_changed} = run(state)
-    refute Backfill.ready?(state)
+    assert {:error, :source_changed} = Backfill.run([cursor: cursor] ++ opts(state))
     repo.update_all(row, set: [node_ids: ["historical", "fact"]])
+    assert {:ok, {:more, cursor}} = Backfill.step(opts(state, 10))
+    assert {:ok, {:more, cursor}} = Backfill.step([cursor: cursor] ++ opts(state, 10))
     repo.update_all("copy_node_metadata", set: [tenant_id: "other"])
-    assert {:error, :source_changed} = run(state)
-    refute Backfill.ready?(state)
+    assert {:error, :source_changed} = Backfill.run([cursor: cursor] ++ opts(state))
     repo.update_all("copy_node_metadata", set: [tenant_id: "t1"])
-    assert run(state) === {:ok, :ready}
+    assert :ok = Backfill.run(opts(state))
     assert repo.all(from i in receipts, order_by: i.source_id) == before
-    assert repo.one(from n in "copy_node_maintenance", select: n.revision) == 1
   end
 
-  test "checkpoint failure rolls back the page; expansion stays in SQL", %{
+  test "replayed pages keep expansion in SQL", %{
     state: state,
     repo: repo
   } do
@@ -209,29 +186,16 @@ defmodule MnemosyneEcto.BackfillTest do
     for id <- members, do: legacy(repo, id, "semantic", %{"membership" => ["hub"]})
     legacy(repo, "another", "intent", %{}, repo_id: "other")
     migrate(repo, 2, Upgrade)
-    other = from p in "copy_maintenance_backfill", where: p.repo_id == "other"
-    repo.update_all(other, set: [cursor: "busy"])
-
-    repo.query!(
-      "CREATE UNIQUE INDEX reject_checkpoint ON copy_maintenance_backfill (phase) WHERE cursor IS NOT NULL"
-    )
-
-    assert {:error, _} = Backfill.step(opts(state))
-    assert {"edges", nil} = checkpoint(repo)
-    assert repo.aggregate("copy_edges", :count) == 0
-    repo.update_all(other, set: [cursor: nil])
 
     event = repo.config()[:telemetry_prefix] ++ [:query]
     ref = make_ref()
     :ok = :telemetry.attach(ref, event, &__MODULE__.capture/4, {self(), ref})
 
     try do
-      assert Backfill.step(opts(state)) === {:ok, :more}
+      assert {:ok, {:more, cursor}} = Backfill.step(opts(state))
+      assert {:ok, {:more, ^cursor}} = Backfill.step(opts(state))
       assert repo.aggregate("copy_edges", :count) == 100
-      assert Backfill.step(opts(state, 100)) === {:ok, :more}
-      assert Backfill.step(opts(state, 100)) === {:ok, :more}
-      assert {"keys", _} = checkpoint(repo)
-      assert run(state, 101) === {:ok, :ready}
+      assert :ok = Backfill.run([cursor: cursor] ++ opts(state, 101))
     after
       :telemetry.detach(ref)
     end
@@ -251,34 +215,28 @@ defmodule MnemosyneEcto.BackfillTest do
     legacy(repo, "a", "semantic", %{"provenance" => ["b"]})
     legacy(repo, "b", "source", %{"provenance" => ["a"]})
     migrate(repo, 2, Upgrade)
-    for phase <- ~W(edges keys work), do: advance_phase(state, phase)
+    # Finish the edge and key phases, then corrupt the result before verification.
+    cursor =
+      Enum.reduce(1..4, nil, fn _, cursor ->
+        assert {:ok, {:more, next}} = Backfill.step([cursor: cursor] ++ opts(state, 2))
+        next
+      end)
+
     repo.update_all("copy_edges", set: [type: "sibling"])
 
     assert {:error, {:edge_mismatch, ["missing", "a", "provenance", "b"]}} =
-             Backfill.step(opts(state))
-
-    refute Backfill.ready?(state)
+             Backfill.step([cursor: cursor] ++ opts(state))
 
     repo.insert_all("copy_edges", [
       %{tenant_id: "t1", repo_id: "r1", node_a: "a", node_b: "b", type: "provenance"}
     ])
 
     assert {:error, {:edge_mismatch, ["unexpected", "a", "sibling", "b"]}} =
-             Backfill.step(opts(state))
+             Backfill.run(opts(state))
 
-    refute Backfill.ready?(state)
     links(repo, "a", %{"provenance" => ["b"], "sibling" => ["b"]})
-    assert Backfill.step(opts(state)) === {:ok, :more}
-
-    assert {:error, {:edge_mismatch, ["unexpected", "b", "sibling", "a"]}} =
-             Backfill.step(opts(state))
-
     links(repo, "b", %{"provenance" => ["a"], "sibling" => ["a"]})
-    links(repo, "a", %{"provenance" => ["b"]})
-    assert {:error, {:edge_mismatch, ["unexpected", "a", "sibling", "b"]}} = run(state)
-    refute Backfill.ready?(state)
-    links(repo, "a", %{"provenance" => ["b"], "sibling" => ["b"]})
-    assert run(state) === {:ok, :ready}
+    assert :ok = Backfill.run(opts(state))
   end
 
   defp links(repo, id, links) do
@@ -304,30 +262,6 @@ defmodule MnemosyneEcto.BackfillTest do
     }
 
     repo.insert!(struct!(row, opts))
-  end
-
-  defp checkpoint(repo) do
-    repo.one(
-      from p in "copy_maintenance_backfill",
-        where: p.tenant_id == "t1" and p.repo_id == "r1",
-        select: {p.phase, p.cursor}
-    )
-  end
-
-  defp advance_phase(state, phase) do
-    Enum.reduce_while(1..10, nil, fn _, _ ->
-      assert Backfill.step(opts(state)) === {:ok, :more}
-      if elem(checkpoint(state.repo), 0) == phase, do: {:cont, nil}, else: {:halt, :ok}
-    end)
-  end
-
-  defp run(state, size \\ 1) do
-    Enum.reduce_while(1..50, nil, fn _, _ ->
-      case Backfill.step(opts(state, size)) do
-        {:ok, :more} -> {:cont, nil}
-        result -> {:halt, result}
-      end
-    end)
   end
 
   defp opts(state, size \\ 1), do: [batch_size: size] ++ Map.to_list(state)

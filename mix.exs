@@ -53,7 +53,7 @@ defmodule MnemosyneEcto.MixProject do
       {:ex_cedar, "~> 0.1", only: :test},
       {:mimic, "~> 2.0", only: :test},
       {:mix_audit, ">= 0.0.0", only: [:dev, :test], runtime: false},
-      {:mnemosyne, "~> 0.12.0-rc.0"},
+      {:mnemosyne, "~> 0.12.0-rc.1"},
       {:octo_fetch, "~> 0.4.0"},
       {:oeditus_credo, "~> 0.8", only: [:dev], runtime: false},
       {:pgvector, "~> 0.3", optional: true},
@@ -93,9 +93,13 @@ defmodule MnemosyneEcto.MixProject do
       source_url: "https://github.com/edlontech/mnemosyne_ecto",
       extras: [
         {"README.md", title: "Overview"},
+        {"guides/updating-to-0.7.md", title: "Updating to 0.7"},
         {"LICENSE", title: "License"}
       ],
       groups_for_extras: [
+        "Updating versions": [
+          "guides/updating-to-0.7.md"
+        ],
         About: [
           "LICENSE"
         ]
