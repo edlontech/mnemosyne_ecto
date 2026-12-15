@@ -99,10 +99,9 @@ defmodule MnemosyneEcto.BackfillTest do
     assert Work.pending(state) === {:ok, %{tags: 0, intents: 1, semantics: 1}, state}
 
     assert repo.all(
-             from n in "copy_nodes",
-               where: n.revision != 0,
-               order_by: n.id,
-               select: {n.id, n.revision}
+             from n in "copy_node_maintenance",
+               order_by: n.node_id,
+               select: {n.node_id, n.revision}
            ) == [{"A", 1}, {"j", 1}, {"z", 1}]
   end
 
@@ -197,7 +196,7 @@ defmodule MnemosyneEcto.BackfillTest do
     repo.update_all("copy_node_metadata", set: [tenant_id: "t1"])
     assert run(state) === {:ok, :ready}
     assert repo.all(from i in receipts, order_by: i.source_id) == before
-    assert repo.one(from n in "copy_nodes", select: n.revision) == 1
+    assert repo.one(from n in "copy_node_maintenance", select: n.revision) == 1
   end
 
   test "checkpoint failure rolls back the page; expansion stays in SQL", %{

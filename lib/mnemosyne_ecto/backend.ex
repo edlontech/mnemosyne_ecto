@@ -778,12 +778,13 @@ defmodule MnemosyneEcto.Backend do
         &NodeSerializer.to_storage_row(&1, state.tenant_id, state.repo_id, state.adapter)
       )
 
-    changed_rows = changed_rows(rows, state)
+    {changed_rows, replacing?} = changed_rows(rows, state)
     classified = audience_changes(changeset.metadata, state)
     edges = Edges.changed_roots(changeset, state)
     nodes = Enum.uniq(Enum.map(changed_rows, & &1.id) ++ classified)
     changed = Enum.uniq(nodes ++ edges)
-    invalidate!(changed, state)
+    # Additions and link-only writes preserve every old neighbor. One pass after insert suffices.
+    if replacing? or classified != [], do: invalidate!(changed, state)
     insert_nodes(changed_rows, state)
     check!(Edges.apply_changeset(changeset, state), state)
     upsert_metadata(changeset.metadata, state)
@@ -791,7 +792,7 @@ defmodule MnemosyneEcto.Backend do
     invalidate!(changed, state)
   end
 
-  defp changed_rows([], _state), do: []
+  defp changed_rows([], _state), do: {[], false}
 
   defp changed_rows(rows, state) do
     ids = Enum.map(rows, & &1.id)
@@ -804,7 +805,8 @@ defmodule MnemosyneEcto.Backend do
       |> state.repo.all()
       |> Map.new()
 
-    Enum.reject(rows, &({&1.type, &1.data, &1.embedding} == stored[&1.id]))
+    changed = Enum.reject(rows, &({&1.type, &1.data, &1.embedding} == stored[&1.id]))
+    {changed, map_size(stored) > 0}
   end
 
   defp invalidate!([], _state), do: :ok

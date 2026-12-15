@@ -48,9 +48,15 @@ defmodule MnemosyneEcto.VectorCandidatesTest do
   end
 
   defp revise!(state, id, revision, digest) do
-    from(n in @nodes,
-      where: n.id == ^id,
-      update: [set: [revision: ^revision, negative_digest: type(^digest, :binary)]]
+    source = "#{state.prefix}node_maintenance"
+
+    state.repo.insert_all(source, [
+      %{tenant_id: state.tenant_id, repo_id: state.repo_id, node_id: id, revision: revision}
+    ])
+
+    from(r in source,
+      where: r.node_id == ^id,
+      update: [set: [negative_digest: type(^digest, :binary)]]
     )
     |> state.repo.update_all([])
   end

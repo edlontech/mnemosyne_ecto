@@ -143,10 +143,15 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       assert %{links: %{"membership" => ["tag-1"]}} =
                Enum.find(before.nodes, &(&1.id == "fact-1"))
 
-      assert repo.all(from n in "v3legacy_nodes", select: {n.revision, n.negative_digest}) ==
+      assert repo.all(
+               from n in "v3legacy_nodes",
+                 left_join: r in "v3legacy_node_maintenance",
+                 on: r.node_id == n.id and r.tenant_id == n.tenant_id and r.repo_id == n.repo_id,
+                 select: {coalesce(r.revision, 0), r.negative_digest}
+             ) ==
                [{0, nil}, {0, nil}, {0, nil}]
 
-      for table <- ~w(edges tag_keys maintenance_work) do
+      for table <- ~w(edges tag_keys node_maintenance maintenance_work) do
         assert repo.aggregate("v3legacy_#{table}", :count) == 0
       end
 
@@ -267,6 +272,12 @@ defmodule MnemosyneEcto.MigrationsV3Test do
 
     test "pending work is unique per operation and subject, scoped and cascades", %{repo: repo} do
       insert_nodes(repo, "v3fresh_", [{"r1", "fact"}])
+      revisions = "v3fresh_node_maintenance"
+      row = %{tenant_id: "t1", repo_id: "r1", node_id: "fact"}
+      assert insert(repo, revisions, row) == :ok
+      assert insert(repo, revisions, row) == :unique_violation
+      assert insert(repo, revisions, %{row | repo_id: "r2"}) == :foreign_key_violation
+      assert repo.one(from r in revisions, select: {r.revision, r.negative_digest}) == {0, nil}
       work = {"v3fresh_maintenance_work", Work}
 
       for operation <- ~w(tags intents semantics) do
@@ -280,6 +291,7 @@ defmodule MnemosyneEcto.MigrationsV3Test do
       repo.delete_all(from n in "v3fresh_nodes", where: n.id == "fact")
 
       assert repo.aggregate("v3fresh_maintenance_work", :count) == 0
+      assert repo.aggregate(revisions, :count) == 0
     end
 
     test "indexes cover scoped identity, both edge directions, owners and claim order", %{
@@ -295,6 +307,7 @@ defmodule MnemosyneEcto.MigrationsV3Test do
           {"tenant_id,repo_id,audience_key,value", true, true},
           {"tenant_id,repo_id,node_id", false, false}
         ],
+        "node_maintenance" => [{"tenant_id,repo_id,node_id", true, false}],
         "maintenance_work" => [
           {"tenant_id,repo_id,node_id,operation", true, false},
           {"tenant_id,repo_id,operation,available_at,node_id", false, false}

@@ -221,11 +221,13 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
       as: :meta,
       on: m.tenant_id == n.tenant_id and m.node_id == n.id,
       where: n.tenant_id == ^state.tenant_id and n.repo_id == ^state.repo_id,
+      left_join: r in ^"#{state.prefix}node_maintenance",
+      on: r.tenant_id == n.tenant_id and r.repo_id == n.repo_id and r.node_id == n.id,
       where: n.id in ^ids and n.type == "tag",
       select: %{
         id: n.id,
-        revision: n.revision,
-        negative_digest: n.negative_digest,
+        revision: coalesce(r.revision, 0),
+        negative_digest: r.negative_digest,
         created_at: n.created_at,
         data: n.data,
         audience: m.audience
@@ -271,12 +273,14 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
         left_join: m in ^MetadataQueries.source(state),
         as: :meta,
         on: m.tenant_id == n.tenant_id and m.node_id == n.id,
+        left_join: r in ^"#{state.prefix}node_maintenance",
+        on: r.tenant_id == n.tenant_id and r.repo_id == n.repo_id and r.node_id == n.id,
         where: n.type == "semantic",
         where: ^same_audience(:meta, audience),
         select: %{
           tag: x.tag,
           id: n.id,
-          revision: n.revision,
+          revision: coalesce(r.revision, 0),
           data: n.data,
           rank: over(row_number(), partition_by: x.tag, order_by: n.id)
         }

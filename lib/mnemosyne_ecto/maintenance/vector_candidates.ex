@@ -72,6 +72,9 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
       left_join: m in ^MetadataQueries.source(state),
       as: :meta,
       on: m.tenant_id == n.tenant_id and m.node_id == n.id,
+      left_join: r in ^"#{state.prefix}node_maintenance",
+      as: :maintenance,
+      on: r.tenant_id == n.tenant_id and r.repo_id == n.repo_id and r.node_id == n.id,
       where: n.tenant_id == ^state.tenant_id and n.repo_id == ^state.repo_id,
       where: n.id == ^id and n.type == ^Map.fetch!(@types, operation),
       select: ^projection(operation),
@@ -89,6 +92,9 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
       left_join: m in ^MetadataQueries.source(state),
       as: :meta,
       on: m.tenant_id == c.tenant_id and m.node_id == c.id,
+      left_join: r in ^"#{state.prefix}node_maintenance",
+      as: :maintenance,
+      on: r.tenant_id == c.tenant_id and r.repo_id == c.repo_id and r.node_id == c.id,
       where: c.tenant_id == ^state.tenant_id and c.repo_id == ^state.repo_id,
       where: c.type == ^Map.fetch!(@types, operation) and c.id != ^id,
       where: not is_nil(c.embedding) and not is_nil(s.embedding),
@@ -151,8 +157,8 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
   defp projection(operation, binding \\ :node) do
     node = %{
       id: dynamic([{^binding, n}], n.id),
-      revision: dynamic([{^binding, n}], n.revision),
-      negative_digest: dynamic([{^binding, n}], n.negative_digest),
+      revision: dynamic([maintenance: r], coalesce(r.revision, 0)),
+      negative_digest: dynamic([maintenance: r], r.negative_digest),
       created_at: dynamic([{^binding, n}], n.created_at),
       data: dynamic([{^binding, n}], n.data),
       audience: dynamic([meta: m], m.audience)

@@ -21,7 +21,7 @@ defmodule MnemosyneEcto.MaintenanceMergeTest do
     label: "Feature Flag",
     aliases: ["FF", "Feature Flags", "Toggle"]
   }
-  @tables ~w(nodes edges node_metadata tag_keys maintenance_work ingestions)
+  @tables ~w(nodes edges node_metadata node_maintenance tag_keys maintenance_work ingestions)
 
   setup %{repo: repo} do
     :ok = Sandbox.checkout(repo)

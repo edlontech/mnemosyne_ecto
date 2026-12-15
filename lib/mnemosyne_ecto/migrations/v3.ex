@@ -21,12 +21,20 @@ defmodule MnemosyneEcto.Migrations.V3 do
     nodes = "#{prefix}nodes"
     sql = sql_types(repo().__adapter__())
 
-    alter table(nodes) do
-      add :revision, :bigint, null: false, default: 0
-      add :negative_digest, :binary
-    end
-
     create unique_index(nodes, [:tenant_id, :repo_id, :id], name: "#{prefix}nodes_scope_index")
+
+    # Keep high-fanout revision writes off rows indexed by pgvector.
+    execute """
+    CREATE TABLE "#{prefix}node_maintenance" (
+      tenant_id TEXT NOT NULL,
+      repo_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      revision #{sql.integer} NOT NULL DEFAULT 0,
+      negative_digest #{sql.binary},
+      PRIMARY KEY (tenant_id, repo_id, node_id),
+      #{node_reference(prefix, "node_id")}
+    )
+    """
 
     execute """
     CREATE TABLE "#{prefix}edges" (
@@ -127,12 +135,8 @@ defmodule MnemosyneEcto.Migrations.V3 do
     drop table("#{prefix}maintenance_work")
     drop table("#{prefix}tag_keys")
     drop table("#{prefix}edges")
+    drop table("#{prefix}node_maintenance")
     drop index(nodes, [:tenant_id, :repo_id, :id], name: "#{prefix}nodes_scope_index")
-
-    alter table(nodes) do
-      remove :negative_digest
-      remove :revision
-    end
 
     :ok
   end

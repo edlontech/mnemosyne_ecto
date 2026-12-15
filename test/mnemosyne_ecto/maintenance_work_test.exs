@@ -280,7 +280,9 @@ defmodule MnemosyneEcto.MaintenanceWorkTest do
 
   defp node_digest(id, state) do
     state.repo.one!(
-      from n in "#{state.prefix}nodes", where: n.id == ^id, select: n.negative_digest
+      from r in "#{state.prefix}node_maintenance",
+        where: r.node_id == ^id,
+        select: r.negative_digest
     )
   end
 

@@ -1,6 +1,8 @@
 defmodule MnemosyneEcto.Maintenance.Work do
   @moduledoc """
   Durable V3 work, scoped by prefix, tenant, repository and operation.
+  Revisions and rejections live in `node_maintenance`, not the vector-indexed
+  node row. Until first touched a node has revision zero and no rejection.
   Leases use the database clock. Their public expiry is Unix milliseconds.
   `transaction/2` accepts a zero-argument, database-only function returning
   `{:ok, value}` or `{:error, reason}`. Propagate nested errors to roll back
@@ -24,7 +26,12 @@ defmodule MnemosyneEcto.Maintenance.Work do
   @spec touch(B.op(), Ecto.Query.t(), map()) :: B.write()
   def touch(op, subjects, state) when op in @operations do
     subjects = if subjects.select, do: subjects, else: select(subjects, [n], n.id)
-    selected = from n in nodes(state), where: n.id in subquery(subjects), select: n.id
+
+    selected =
+      from n in nodes(state),
+        where: n.id in subquery(subjects),
+        select: {n.tenant_id, n.repo_id, n.id}
+
     {sql, params} = state.repo.to_sql(:all, selected)
 
     transaction(state, fn ->
@@ -34,13 +41,19 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   defp touch_selected(state, op, sql, params) do
-    nodes = table(state, "nodes")
+    revisions = table(state, "node_maintenance")
     work = table(state, "maintenance_work")
-    bump = "UPDATE #{nodes} SET revision = revision + 1, negative_digest = NULL"
+
+    bump = """
+    INSERT INTO #{revisions} AS r (tenant_id, repo_id, node_id, revision)
+    SELECT tenant_id, repo_id, id, 1 FROM selected WHERE TRUE ORDER BY id
+    ON CONFLICT (tenant_id, repo_id, node_id) DO UPDATE SET
+    revision = r.revision + 1, negative_digest = NULL
+    """
 
     enqueue = """
     INSERT INTO #{work} (tenant_id, repo_id, node_id, operation, revision, available_at)
-    SELECT tenant_id, repo_id, id, '#{op}', revision,
+    SELECT tenant_id, repo_id, node_id, '#{op}', revision,
     """
 
     coalesce = """
@@ -53,24 +66,29 @@ defmodule MnemosyneEcto.Maintenance.Work do
       Adapter.Postgres ->
         state.repo.query!(
           """
-          WITH touched AS (#{bump} WHERE id IN (#{sql}) RETURNING tenant_id, repo_id, id, revision)
+          WITH selected(tenant_id, repo_id, id) AS (#{sql}),
+          touched AS (#{bump} RETURNING tenant_id, repo_id, node_id, revision)
           #{enqueue} clock_timestamp() FROM touched #{coalesce}
           """,
           params
         )
 
       Adapter.SQLite ->
-        # SQLite cannot feed UPDATE RETURNING into a CTE. Freeze the selection
-        # before advancing revisions, on the connection holding the writer lock.
+        # SQLite cannot feed RETURNING into a CTE. Freeze the selection under the writer lock.
         ids = "temp.mnemosyne_work_touch_ids"
-        state.repo.query!("CREATE TEMP TABLE #{ids} (id TEXT PRIMARY KEY) WITHOUT ROWID")
-        state.repo.query!("INSERT INTO #{ids} #{sql}", params)
-        filter = "WHERE id IN (SELECT id FROM #{ids})"
-        state.repo.query!("#{bump} #{filter}")
 
         state.repo.query!(
-          "#{enqueue} strftime('%Y-%m-%dT%H:%M:%f000Z','now') FROM #{nodes} #{filter} #{coalesce}"
+          "CREATE TEMP TABLE #{ids} (tenant_id TEXT, repo_id TEXT, id TEXT PRIMARY KEY) WITHOUT ROWID"
         )
+
+        state.repo.query!("INSERT INTO #{ids} #{sql}", params)
+        state.repo.query!("WITH selected AS (SELECT * FROM #{ids}) #{bump}")
+
+        state.repo.query!("""
+        #{enqueue} strftime('%Y-%m-%dT%H:%M:%f000Z','now') FROM #{revisions}
+        WHERE (tenant_id, repo_id, node_id) IN (SELECT tenant_id, repo_id, id FROM #{ids})
+        #{coalesce}
+        """)
 
         state.repo.query!("DROP TABLE #{ids}")
     end
@@ -145,8 +163,21 @@ defmodule MnemosyneEcto.Maintenance.Work do
   defp validate_locked(item, state) do
     expected = Map.put_new(item.dependencies, item.id, item.revision)
     ids = Map.keys(expected)
-    q = from n in nodes(state), where: n.id in ^ids, order_by: n.id, select: {n.id, n.revision}
-    actual = q |> lock_for(state, :update) |> state.repo.all() |> Map.new()
+    # Only a missing revision needs to block first-touch FK checks. Otherwise let
+    # concurrent enqueues take KEY SHARE while we wait for the revision lock.
+    identity_lock = if 0 in Map.values(expected), do: :update, else: :identity
+    identities = from n in nodes(state), where: n.id in ^ids, order_by: n.id, select: n.id
+
+    present =
+      identities |> lock_for(state, identity_lock) |> state.repo.all() |> Map.new(&{&1, 0})
+
+    revisions =
+      from r in scoped(state, "node_maintenance"),
+        where: r.node_id in ^ids,
+        order_by: r.node_id,
+        select: {r.node_id, r.revision}
+
+    actual = revisions |> lock_for(state, :update) |> state.repo.all() |> Enum.into(present)
     lease = owned(item, state) |> lock_for(state, :update)
 
     if actual == expected and actual[item.id] == item.revision and state.repo.exists?(lease),
@@ -173,8 +204,8 @@ defmodule MnemosyneEcto.Maintenance.Work do
 
   defp save_digest(%{id: id, negative_digest: digest}, state) do
     q =
-      from n in nodes(state),
-        where: n.id == ^id,
+      from r in scoped(state, "node_maintenance"),
+        where: r.node_id == ^id,
         update: [set: [negative_digest: type(^digest, :binary)]]
 
     {1, _} = state.repo.update_all(q, [])
@@ -270,6 +301,9 @@ defmodule MnemosyneEcto.Maintenance.Work do
 
   defp lock_for(query, %{adapter: Adapter.Postgres}, :claim),
     do: lock(query, "FOR UPDATE SKIP LOCKED")
+
+  defp lock_for(query, %{adapter: Adapter.Postgres}, :identity),
+    do: lock(query, "FOR NO KEY UPDATE")
 
   defp lock_for(query, %{adapter: Adapter.Postgres}, :update), do: lock(query, "FOR UPDATE")
   defp lock_for(query, %{adapter: Adapter.SQLite}, _), do: query

@@ -32,8 +32,6 @@ defmodule MnemosyneEcto.Schema.Node do
         field :embedding, unquote(embedding_type)
         field :links, MnemosyneEcto.Ecto.Links, default: %{}, load_in_query: false
         field :created_at, :utc_datetime_usec
-        field :revision, :integer, default: 0
-        field :negative_digest, :binary
       end
     end
   end
