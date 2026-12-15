@@ -8,22 +8,39 @@ defmodule MnemosyneEcto.Migrations do
   correct DDL for PostgreSQL with pgvector or SQLite with sqlite-vec. V1 creates
   all three dynamically prefixed tables: graph nodes, node metadata, and permanent
   ingestion records. V2 adds immutable audiences and JSON caller metadata.
+  V3 adds typed edges, scoped lexical keys, node maintenance state, pending
+  work and backfill checkpoints. The migration does not copy legacy links.
 
   ## Usage
 
       defmodule MyApp.Repo.Migrations.AddMnemosyne do
         use Ecto.Migration
 
-        def up, do: MnemosyneEcto.Migrations.up(version: 2, embedding_dimensions: 1536)
+        def up, do: MnemosyneEcto.Migrations.up(version: 3, embedding_dimensions: 1536)
         def down, do: MnemosyneEcto.Migrations.down(version: 1)
       end
+
+  ## Upgrading V2 to V3
+
+  Stop writers including recall accounting and maintenance, then back up the
+  database. Use a new application migration for each existing prefix:
+
+      def up, do: MnemosyneEcto.Migrations.up(version: 3, prefix: "mnemosyne_")
+      def down, do: MnemosyneEcto.Migrations.down(version: 3, prefix: "mnemosyne_")
+
+  Outside the migration, repeat `MnemosyneEcto.Backfill.step/1` for every
+  tenant and repo until `{:ok, :ready}`. Stop and investigate errors. Check
+  counts, receipts and readiness before starting V3 writers. Empty new scopes
+  need no backfill. Once any scope is live, V3 refuses schema-only rollback:
+  the JSON links are stale. Restore a backup plus replay or use a verified
+  reverse export instead. See the README for the full procedure.
 
   ## Upgrading V1
 
   Add a new application migration calling `up(version: 2)` and `down(version: 2)`.
   Supply the same `:prefix` as the original migration. V2 preserves existing nodes
   and ingestion records; legacy audiences remain nil and custom metadata reads
-  as an empty map. Run V2 before starting the updated backend.
+  as an empty map. Complete the V3 upgrade above before starting this backend.
 
   Pre-ingestion schemas predating the rewritten V1 are not supported by this
   upgrade. Rolling back V2 removes audience labels and custom metadata; do not
