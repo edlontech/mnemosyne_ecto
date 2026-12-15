@@ -68,7 +68,7 @@ defmodule MnemosyneEcto.MaintenanceMergeTest do
     assert DateTime.compare(meta.last_accessed_at, ~U[2024-04-01 00:00:00Z]) == :eq
     assert meta.custom == %{"shared" => "keep", "kept" => 1, "dropped" => 2}
 
-    assert {:ok, owners, ^s} = TagKeys.owners(["Feature Flags", "Toggle", "FF"], @audience, s)
+    owners = TagKeys.owners(["Feature Flags", "Toggle", "FF"], @audience, s)
     assert owners == %{"feature flags" => "keep", "toggle" => "keep", "ff" => "keep"}
     assert {:ok, ^stored, ^s} = Backend.get_ingestion("source", s)
     assert "drop" in stored.receipt.node_ids

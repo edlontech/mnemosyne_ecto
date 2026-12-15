@@ -25,7 +25,7 @@ defmodule MnemosyneEcto.EdgeTraversalTest do
     )
 
     try do
-      assert {:ok, [b], _} = Edges.hydrate([%Tag{id: "b", label: "B"}], state)
+      assert [b] = Edges.hydrate([%Tag{id: "b", label: "B"}], state)
       assert b.links.membership == MapSet.new(["a", "c"])
       assert {:ok, _} = Edges.transfer("b", "d", state)
 

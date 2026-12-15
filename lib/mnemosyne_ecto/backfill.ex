@@ -42,12 +42,7 @@ defmodule MnemosyneEcto.Backfill do
     repo = opts[:repo]
     repo_id = opts[:repo_id]
 
-    with true <-
-           is_atom(repo) and Code.ensure_loaded?(repo) and
-             function_exported?(repo, :__adapter__, 0),
-         true <- is_binary(repo_id) and is_binary(tenant_id),
-         true <- is_integer(size) and size > 0,
-         true <- is_binary(prefix) and prefix =~ ~r/\A[A-Za-z0-9_]*\z/ do
+    if valid_options?(repo, repo_id, tenant_id, size, prefix) do
       state = %{
         repo: repo,
         adapter: Adapter.for_repo(repo),
@@ -58,8 +53,14 @@ defmodule MnemosyneEcto.Backfill do
 
       transact(state, size)
     else
-      false -> {:error, :invalid_options}
+      {:error, :invalid_options}
     end
+  end
+
+  defp valid_options?(repo, repo_id, tenant_id, size, prefix) do
+    is_atom(repo) and Code.ensure_loaded?(repo) and function_exported?(repo, :__adapter__, 0) and
+      is_binary(repo_id) and is_binary(tenant_id) and is_integer(size) and size > 0 and
+      is_binary(prefix) and prefix =~ ~r/\A[A-Za-z0-9_]*\z/
   end
 
   defp transact(state, size) do
@@ -71,9 +72,8 @@ defmodule MnemosyneEcto.Backfill do
 
   defp advance(state, size) do
     query = select(progress(state), [p], {p.phase, p.cursor, type(p.ready, :boolean)})
-    query = if state.adapter == Adapter.Postgres, do: lock(query, "FOR UPDATE"), else: query
 
-    case state.repo.one(query) do
+    case state.repo.one(Work.lock_for(query, state, :update)) do
       nil ->
         if state.repo.exists?(NodeQueries.scoped(state)),
           do: {:error, :missing_checkpoint},
@@ -300,9 +300,9 @@ defmodule MnemosyneEcto.Backfill do
   defp reciprocal(Adapter.Postgres),
     do: "COALESCE((n.links -> l.type) @> jsonb_build_array(l.id), false)"
 
-  defp reciprocal(Adapter.SQLite),
-    do:
-      "EXISTS (SELECT 1 FROM json_each(n.links, '$.' || l.type) r WHERE r.type = 'text' AND r.value = l.id)"
+  defp reciprocal(Adapter.SQLite) do
+    "EXISTS (SELECT 1 FROM json_each(n.links, '$.' || l.type) r WHERE r.type = 'text' AND r.value = l.id)"
+  end
 
   # Either endpoint can be the first to encounter a repaired pair.
   defp copy_edges(state, legacy, edges, params) do

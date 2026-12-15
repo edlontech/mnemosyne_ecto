@@ -83,7 +83,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     Sandbox.unboxed_run(repo, fn ->
       assert {:ok, [%Tag{id: owner, links: links}], ^s} = Backend.get_nodes_by_type([:tag], s)
 
-      assert {:ok, %{"feature flag" => ^owner, "ff" => ^owner}, ^s} =
+      assert %{"feature flag" => ^owner, "ff" => ^owner} =
                TagKeys.owners(["feature flag", "ff"], audience, s)
 
       assert links.membership == MapSet.new(contenders, fn {_, cs} -> hd(cs.additions).id end)
@@ -114,7 +114,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert {:ok, _} = Backend.apply_changeset(Changeset.add_node(Changeset.new(), tag), s)
     meta = NodeMetadata.new(audience: private, access_count: 2)
     assert {:ok, _} = Backend.update_metadata(%{tag.id => meta}, s)
-    assert {:ok, %{"ff" => "owner"}, _} = TagKeys.owners(["ff"], private, s)
+    assert %{"ff" => "owner"} = TagKeys.owners(["ff"], private, s)
 
     cs =
       Changeset.new()
@@ -127,7 +127,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert {:ok, %Tag{label: "Feature Flag"}, _} = Backend.get_node("owner", s)
     assert {:ok, nil, _} = Backend.get_node("replaced", s)
     assert {:ok, %{"owner" => %{access_count: 4}}, _} = Backend.get_metadata(["owner"], s)
-    assert {:ok, %{"ff" => "public"}, _} = TagKeys.owners(["ff"], nil, s)
+    assert %{"ff" => "public"} = TagKeys.owners(["ff"], nil, s)
   end
 
   test "long_label_wakes_existing_acronym", %{state: s} do
@@ -146,8 +146,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
       for old <- items, do: assert({:error, :stale} = Work.complete_work(old, s))
       assert {:ok, [next], _} = Work.claim_work(:tags, 2, s)
       assert next.id == first.id
-      assert {:ok, owners, _} = TagKeys.owners([second.label], nil, s)
-      assert owners == %{}
+      assert TagKeys.owners([second.label], nil, s) == %{}
       assert {:ok, _} = Backend.delete_nodes([first.id], s)
     end
   end
@@ -222,8 +221,8 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
       |> Changeset.put_metadata("new", NodeMetadata.new(access_count: 7))
 
     assert {:ok, _} = Backend.apply_changeset(cs, s)
-    assert {:ok, %{"data base" => "new"}, _} = TagKeys.owners(["data-base"], :repo, s)
-    assert {:ok, %{"data base" => "owner"}, _} = TagKeys.owners(["data-base"], private, s)
+    assert %{"data base" => "new"} = TagKeys.owners(["data-base"], :repo, s)
+    assert %{"data base" => "owner"} = TagKeys.owners(["data-base"], private, s)
 
     assert {:ok, %{"owner" => %{access_count: 0}, "new" => %{access_count: 7}}, _} =
              Backend.get_metadata(["owner", "new"], s)
@@ -249,8 +248,7 @@ defmodule MnemosyneEcto.MaintenanceIngestionTest do
     assert {:ok, nil, _} = Backend.get_node("fact", s)
     assert {:ok, metadata, _} = Backend.get_metadata(["tag"], s)
     assert metadata == %{}
-    assert {:ok, owners, _} = TagKeys.owners(["data-base"], nil, s)
-    assert owners == %{}
+    assert TagKeys.owners(["data-base"], nil, s) == %{}
     assert {:ok, %{tags: 0, semantics: 0}, _} = Work.pending(s)
   end
 

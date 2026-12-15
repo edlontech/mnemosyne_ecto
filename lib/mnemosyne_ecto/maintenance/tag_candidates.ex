@@ -12,8 +12,9 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
   The database narrows tags to those holding the subject's singular key,
   initials, all of its tokens or none but its tokens, then ranks them: equal
   keys first by `Mnemosyne.Pipeline.TagConsolidator.survivor_rank/3`, the
-  others by membership count then ID. Token multiplicities are checked before limiting to five neighbors. A membership counts only when
-  the member shares the tag's audience.
+  others by membership count then ID. Token multiplicities are checked before
+  limiting to five neighbors. A membership counts only when the member shares
+  the tag's audience.
 
   Projections carry the fields `Mnemosyne.Maintenance.Policy` reads, including
   up to three same-audience semantic member propositions per tag in ID order.
@@ -26,12 +27,12 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
 
   alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.Pipeline.TagKeys, as: LexicalKeys
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Queries.MetadataQueries
   alias MnemosyneEcto.Schema.TagKey
 
   @limit 5
   @facts 3
-  @repo_audience :erlang.term_to_binary(:repo, [:deterministic])
   @row_types %{
     id: :string,
     revision: :integer,
@@ -56,7 +57,7 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
         tokens = subject.label |> LexicalKeys.singular() |> String.split()
         ids = if tokens == [], do: [], else: neighbors(id, tokens, audience, state)
         ranked = Map.new(project(ids, state), fn {tag, _audience} -> {tag.id, tag} end)
-        candidates = for id <- ids, tag = ranked[id], tag.audience == subject.audience, do: tag
+        candidates = for id <- ids, tag = ranked[id], do: tag
         facts = facts([id | ids], audience, state)
 
         [subject | candidates] = Enum.map([subject | candidates], &with_facts(&1, facts))
@@ -78,7 +79,8 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
   end
 
   defp ranking(id, tokens, audience, state) do
-    audience_key = audience_key(audience)
+    # Matches the keys `MnemosyneEcto.TagKeys` writes, which re-encode the decoded audience.
+    audience_key = Audience.key(Audience.decode(audience))
 
     from m in subquery(matches(tokens, audience_key, state)),
       join: n in ^nodes(state),
@@ -188,12 +190,21 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
   defp membership_count(state) do
     edges = edges(state)
     meta = "#{state.prefix}node_metadata"
-    repo = @repo_audience
+    repo = Audience.repo()
 
     dynamic(
       [tag: n, meta: t],
       fragment(
-        "(SELECT count(*) FROM ? AS e LEFT JOIN ? AS m ON m.tenant_id = e.tenant_id AND m.node_id = e.node_b WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_a = ? AND e.type = 'membership' AND COALESCE(m.audience, ?) = ?) + (SELECT count(*) FROM ? AS e LEFT JOIN ? AS m ON m.tenant_id = e.tenant_id AND m.node_id = e.node_a WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_b = ? AND e.type = 'membership' AND COALESCE(m.audience, ?) = ?)",
+        """
+        (SELECT count(*) FROM ? AS e
+         LEFT JOIN ? AS m ON m.tenant_id = e.tenant_id AND m.node_id = e.node_b
+         WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_a = ? AND e.type = 'membership'
+           AND COALESCE(m.audience, ?) = ?)
+        + (SELECT count(*) FROM ? AS e
+         LEFT JOIN ? AS m ON m.tenant_id = e.tenant_id AND m.node_id = e.node_a
+         WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_b = ? AND e.type = 'membership'
+           AND COALESCE(m.audience, ?) = ?)
+        """,
         identifier(^edges),
         identifier(^meta),
         n.tenant_id,
@@ -243,7 +254,7 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
         revision: loaded.revision,
         negative_digest: loaded.negative_digest,
         created_at: loaded.created_at,
-        audience: decode(row.audience) || :repo,
+        audience: Audience.decode(row.audience) || :repo,
         label: loaded.data["label"],
         aliases: loaded.data["aliases"] || [],
         membership_count: loaded.membership_count
@@ -298,11 +309,12 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
   end
 
   defp same_audience(binding, audience) do
-    audience = audience || @repo_audience
+    repo = Audience.repo()
+    audience = audience || repo
 
     dynamic(
       [{^binding, m}],
-      coalesce(m.audience, type(^@repo_audience, :binary)) == type(^audience, :binary)
+      coalesce(m.audience, type(^repo, :binary)) == type(^audience, :binary)
     )
   end
 
@@ -311,16 +323,6 @@ defmodule MnemosyneEcto.Maintenance.TagCandidates do
       where: e.tenant_id == ^state.tenant_id and e.repo_id == ^state.repo_id,
       where: e.type == "membership"
   end
-
-  # Matches the keys `MnemosyneEcto.TagKeys` writes, which re-encode the decoded audience.
-  defp audience_key(audience),
-    do: :erlang.term_to_binary(decode(audience) || :repo, [:deterministic])
-
-  defp decode(nil), do: nil
-
-  # Decodes audiences written by the backend's encode_term/1; `:safe` blocks atom creation.
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp decode(audience), do: :erlang.binary_to_term(audience, [:safe])
 
   defp tag_keys(state) do
     from k in {"#{state.prefix}tag_keys", TagKey},

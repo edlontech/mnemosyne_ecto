@@ -31,6 +31,8 @@ Before `f38f344`, a 10k PostgreSQL hub merge took 2,420.6 ms and a 100k run exce
 
 At 100k, the tag merge leaves 15,001 fact items and the intent merge leaves 20,001 intent items. Affected neighborhoods and same-audience intent sets still cost database time. A smaller batch limits the number of decisions, not the cost of each invalidation.
 
+These runs predate narrowing intent invalidation to the changed intents. The pending intent counts and the intent share of merge and ingestion time below are stale until the benchmark is rerun.
+
 ### Query plans at 100k
 
 The script prints the three slowest statements per phase and their estimated plans after measurement. PostgreSQL uses `INSERT ... ON CONFLICT` on `node_maintenance` and `maintenance_work`, not a bulk `UPDATE` on vector rows. Semantic invalidation includes a sequential node scan and index-only probes of both edge directions. The hub's two invalidation statements took 390.2 and 374.7 ms; edge transfer took 69.8 ms. Neighbor ranking sorts by scoped raw cosine rather than using an approximate shortlist. SQLite uses both covering edge indexes and the scoped node index. Its queue insert plan scans `node_maintenance` and probes the temporary ID set. SQLite plans use the recreated empty temporary table shape because the writer removes it before `EXPLAIN`.

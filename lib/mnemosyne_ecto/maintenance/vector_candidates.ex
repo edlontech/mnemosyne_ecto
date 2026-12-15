@@ -23,10 +23,10 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
   alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.SemanticConsolidator
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Queries.MetadataQueries
 
   @types %{intents: "intent", semantics: "semantic"}
-  @repo_audience :erlang.term_to_binary(:repo, [:deterministic])
   @row_types %{
     id: :string,
     revision: :integer,
@@ -55,7 +55,7 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
 
         candidates =
           if embedded,
-            do: neighbor(operation, id, row.audience || @repo_audience, opts, state),
+            do: nearest(operation, id, row.audience || Audience.repo(), opts, state),
             else: []
 
         dependencies = Map.new([subject | candidates], &{&1.id, &1.revision})
@@ -81,10 +81,23 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
       select_merge: %{embedded: not is_nil(n.embedding)}
   end
 
-  defp neighbor(operation, id, audience, opts, state) do
+  # At most one candidate: the strongest eligible neighbor.
+  defp nearest(operation, id, audience, opts, state) do
     score = state.adapter.cosine_similarity()
+    query = ranked(operation, id, audience, score, state)
 
-    from(c in nodes(state),
+    query =
+      if operation == :semantics,
+        do: sharing_tag(query, id, audience, score, opts, state),
+        else: query
+
+    query |> state.repo.all() |> Enum.map(&project(operation, &1, state))
+  end
+
+  defp ranked(operation, id, audience, score, state) do
+    repo = Audience.repo()
+
+    from c in nodes(state),
       as: :candidate,
       join: s in ^nodes(state),
       as: :subject,
@@ -98,21 +111,15 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
       where: c.tenant_id == ^state.tenant_id and c.repo_id == ^state.repo_id,
       where: c.type == ^Map.fetch!(@types, operation) and c.id != ^id,
       where: not is_nil(c.embedding) and not is_nil(s.embedding),
-      where: coalesce(m.audience, type(^@repo_audience, :binary)) == type(^audience, :binary),
+      where: coalesce(m.audience, type(^repo, :binary)) == type(^audience, :binary),
       select: ^projection(operation, :candidate),
       select_merge: ^%{score: score},
       order_by: ^[desc: score],
       order_by: [asc: c.id],
       limit: 1
-    )
-    |> eligible(operation, id, audience, score, opts, state)
-    |> state.repo.all()
-    |> Enum.map(&project(operation, &1, state))
   end
 
-  defp eligible(query, :intents, _id, _audience, _score, _opts, _state), do: query
-
-  defp eligible(query, :semantics, id, audience, score, opts, state) do
+  defp sharing_tag(query, id, audience, score, opts, state) do
     threshold = Keyword.get(opts, :threshold, SemanticConsolidator.default_threshold()) * 1.0
 
     from [candidate: c] in query,
@@ -124,6 +131,8 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
   # endpoint column, so the primary key and the reverse index are probed by
   # endpoint. Only the outer query decides which members are eligible.
   defp shared_tag_members(id, audience, state) do
+    repo = Audience.repo()
+
     tags =
       from x in subquery(neighbors(id, state)),
         join: t in ^nodes(state),
@@ -131,7 +140,7 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
         left_join: m in ^MetadataQueries.source(state),
         on: m.tenant_id == t.tenant_id and m.node_id == t.id,
         where: t.type == "tag",
-        where: coalesce(m.audience, type(^@repo_audience, :binary)) == type(^audience, :binary),
+        where: coalesce(m.audience, type(^repo, :binary)) == type(^audience, :binary),
         select: t.id
 
     from e in membership(state),
@@ -183,7 +192,7 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
 
     loaded
     |> Map.delete(:data)
-    |> Map.put(:audience, decode(row.audience) || :repo)
+    |> Map.put(:audience, Audience.decode(row.audience) || :repo)
     |> Map.merge(fields(operation, loaded.data, row))
   end
 
@@ -196,7 +205,7 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
 
   defp node_metadata(row) do
     %NodeMetadata{
-      audience: decode(row.audience),
+      audience: Audience.decode(row.audience),
       access_count: row.access_count,
       last_accessed_at: row.last_accessed_at,
       created_at: row.meta_created_at,
@@ -204,12 +213,6 @@ defmodule MnemosyneEcto.Maintenance.VectorCandidates do
       reward_count: row.reward_count
     }
   end
-
-  defp decode(nil), do: nil
-
-  # Decodes audiences written by the backend's encode_term/1; `:safe` blocks atom creation.
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp decode(audience), do: :erlang.binary_to_term(audience, [:safe])
 
   defp nodes(state), do: "#{state.prefix}nodes"
   defp edges(state), do: "#{state.prefix}edges"

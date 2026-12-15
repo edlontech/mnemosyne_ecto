@@ -7,23 +7,29 @@ defmodule MnemosyneEcto.Maintenance.Work do
   `transaction/2` accepts a zero-argument, database-only function returning
   `{:ok, value}` or `{:error, reason}`. Propagate nested errors to roll back
   the enclosing transaction. Only the outermost SQLite write may be retried.
+
+  Graph writers run in `graph_transaction/2`, which holds the scope's backfill
+  row for update. Validation shares that row before locking nodes and
+  revisions, so the two never take those row locks in opposite orders.
   """
 
   import Ecto.Query
 
-  alias Mnemosyne.MaintenanceBackend, as: B
+  alias Mnemosyne.MaintenanceBackend
   alias MnemosyneEcto.Adapter
 
   @operations [:tags, :intents, :semantics]
   @lease_ms :timer.minutes(5)
   @retry_ms :timer.seconds(1)
+  # Timestamps are compared as text on SQLite, so every clock read uses this one format.
+  @sqlite_now "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')"
 
   @doc """
   Advances the revision, clears the last rejection and enqueues each selected
   subject once. Pass a scoped nodes query or a query selecting one ID column. The
   selected IDs and their new revisions stay in SQL, including for large fanout.
   """
-  @spec touch(B.op(), Ecto.Query.t(), map()) :: B.write()
+  @spec touch(MaintenanceBackend.op(), Ecto.Query.t(), map()) :: MaintenanceBackend.write()
   def touch(op, subjects, state) when op in @operations do
     subjects = if subjects.select, do: subjects, else: select(subjects, [n], n.id)
 
@@ -85,7 +91,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
         state.repo.query!("WITH selected AS (SELECT * FROM #{ids}) #{bump}")
 
         state.repo.query!("""
-        #{enqueue} strftime('%Y-%m-%dT%H:%M:%f000Z','now') FROM #{revisions}
+        #{enqueue} #{@sqlite_now} FROM #{revisions}
         WHERE (tenant_id, repo_id, node_id) IN (SELECT tenant_id, repo_id, id FROM #{ids})
         #{coalesce}
         """)
@@ -97,7 +103,8 @@ defmodule MnemosyneEcto.Maintenance.Work do
   defp table(state, suffix), do: ~s("#{String.replace(state.prefix, "\"", "\"\"")}#{suffix}")
 
   @doc "Claims at most `limit` eligible generations in availability and ID order."
-  @spec claim_work(B.op(), pos_integer(), map()) :: B.read([B.item()])
+  @spec claim_work(MaintenanceBackend.op(), pos_integer(), map()) ::
+          MaintenanceBackend.read([MaintenanceBackend.item()])
   def claim_work(op, limit, state) when op in @operations and is_integer(limit) and limit > 0 do
     result =
       transaction(state, fn ->
@@ -148,7 +155,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   claim. Call inside the mutation transaction, before changing either endpoint.
   Include every decision-relevant node revision in `item.dependencies`.
   """
-  @spec validate(B.item(), map()) :: B.write()
+  @spec validate(MaintenanceBackend.item(), map()) :: MaintenanceBackend.write()
   def validate(item, state) do
     if state.repo.in_transaction?() do
       storage(fn ->
@@ -161,6 +168,8 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   defp validate_locked(item, state) do
+    # Wait out graph writers first; they lock revisions before nodes.
+    lock_scope(state, :share)
     expected = Map.put_new(item.dependencies, item.id, item.revision)
     ids = Map.keys(expected)
     # Only a missing revision needs to block first-touch FK checks. Otherwise let
@@ -186,7 +195,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   @doc "Acknowledges current evidence, recording a rejection digest only on success."
-  @spec complete_work(B.item(), map()) :: B.write()
+  @spec complete_work(MaintenanceBackend.item(), map()) :: MaintenanceBackend.write()
   def complete_work(item, state) do
     transaction(state, fn ->
       with {:ok, _} <- validate_locked(item, state),
@@ -212,7 +221,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   @doc "Delays retry of this live generation only, regardless of its evidence."
-  @spec release_work(B.item(), map()) :: B.write()
+  @spec release_work(MaintenanceBackend.item(), map()) :: MaintenanceBackend.write()
   def release_work(item, state) do
     transaction(state, fn ->
       next = db_now(state) |> DateTime.add(@retry_ms, :millisecond) |> timestamp(state)
@@ -227,7 +236,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   @doc "Counts all outstanding generations, including delayed and leased rows."
-  @spec pending(map()) :: B.read(B.counts())
+  @spec pending(map()) :: MaintenanceBackend.read(MaintenanceBackend.counts())
   def pending(state) do
     storage(fn ->
       counts =
@@ -247,7 +256,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   @doc "Checks for immediately claimable work without counting the backlog."
-  @spec work_available?(B.op(), map()) :: B.read(boolean())
+  @spec work_available?(MaintenanceBackend.op(), map()) :: MaintenanceBackend.read(boolean())
   def work_available?(op, state) when op in @operations do
     query = lock_for(eligible(op, state), state, :claim)
     storage(fn -> {:ok, state.repo.exists?(query), state} end)
@@ -284,7 +293,7 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   defp clock(Adapter.Postgres), do: dynamic(fragment("clock_timestamp()"))
-  defp clock(Adapter.SQLite), do: dynamic(fragment("strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')"))
+  defp clock(Adapter.SQLite), do: dynamic(fragment(@sqlite_now))
 
   defp db_now(%{adapter: Adapter.Postgres, repo: repo}) do
     [[now]] = repo.query!("SELECT clock_timestamp()").rows
@@ -299,14 +308,57 @@ defmodule MnemosyneEcto.Maintenance.Work do
   defp timestamp(dt, %{adapter: Adapter.SQLite}), do: DateTime.to_iso8601(dt)
   defp timestamp(dt, %{adapter: Adapter.Postgres}), do: dt
 
-  defp lock_for(query, %{adapter: Adapter.Postgres}, :claim),
+  @doc "Adds the PostgreSQL row lock for `mode`. SQLite serializes writers instead."
+  @spec lock_for(Ecto.Query.t(), map(), :claim | :identity | :update | :share) :: Ecto.Query.t()
+  def lock_for(query, %{adapter: Adapter.Postgres}, :claim),
     do: lock(query, "FOR UPDATE SKIP LOCKED")
 
-  defp lock_for(query, %{adapter: Adapter.Postgres}, :identity),
+  def lock_for(query, %{adapter: Adapter.Postgres}, :identity),
     do: lock(query, "FOR NO KEY UPDATE")
 
-  defp lock_for(query, %{adapter: Adapter.Postgres}, :update), do: lock(query, "FOR UPDATE")
-  defp lock_for(query, %{adapter: Adapter.SQLite}, _), do: query
+  def lock_for(query, %{adapter: Adapter.Postgres}, :update), do: lock(query, "FOR UPDATE")
+  def lock_for(query, %{adapter: Adapter.Postgres}, :share), do: lock(query, "FOR SHARE")
+  def lock_for(query, %{adapter: Adapter.SQLite}, _), do: query
+
+  @doc """
+  Runs a graph write in `transaction/2` after taking the scope lock. An empty
+  scope without a backfill checkpoint is activated first. A populated scope that
+  is not ready rolls back with `:backfill_incomplete`.
+  """
+  @spec graph_transaction(map(), (-> {:ok, value} | {:error, term()})) ::
+          {:ok, value} | {:error, term()}
+        when value: var
+  def graph_transaction(state, fun) do
+    transaction(state, fn ->
+      activate!(state)
+      fun.()
+    end)
+  end
+
+  # Readiness is rechecked inside the write transaction; an empty scope without
+  # a checkpoint is activated with it, and an existing row is never overwritten.
+  defp activate!(state) do
+    source = "#{state.prefix}maintenance_backfill"
+    row = %{tenant_id: state.tenant_id, repo_id: state.repo_id, phase: "done"}
+
+    # Serialize graph writers before reading owners. SQLite already holds the writer lock.
+    if match?({1, _}, state.repo.insert_all(source, [row], on_conflict: :nothing)) do
+      if state.repo.exists?(nodes(state)), do: state.repo.rollback(:backfill_incomplete)
+      ready = update(scoped(state, "maintenance_backfill"), set: [ready: type(^true, :boolean)])
+      state.repo.update_all(ready, [])
+    end
+
+    lock_scope(state) || state.repo.rollback(:backfill_incomplete)
+  end
+
+  @doc "Locks the scope's backfill row and returns its readiness, nil without a row."
+  @spec lock_scope(map(), :update | :share) :: boolean() | nil
+  def lock_scope(state, mode \\ :update) do
+    scoped(state, "maintenance_backfill")
+    |> select([p], type(p.ready, :boolean))
+    |> lock_for(state, mode)
+    |> state.repo.one()
+  end
 
   @doc false
   @spec transaction(map(), (-> {:ok, value} | {:error, term()})) ::
@@ -338,11 +390,11 @@ defmodule MnemosyneEcto.Maintenance.Work do
   end
 
   # An enclosing SQLite transaction may have been opened in deferred mode.
-  defp acquire_writer(%{adapter: Adapter.SQLite} = state),
-    do:
-      state.repo.query!(
-        "UPDATE #{table(state, "maintenance_work")} SET revision = revision WHERE 0"
-      )
+  defp acquire_writer(%{adapter: Adapter.SQLite} = state) do
+    state.repo.query!(
+      "UPDATE #{table(state, "maintenance_work")} SET revision = revision WHERE 0"
+    )
+  end
 
   defp acquire_writer(_state), do: :ok
 

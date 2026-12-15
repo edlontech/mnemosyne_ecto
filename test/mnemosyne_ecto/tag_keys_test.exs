@@ -42,10 +42,7 @@ defmodule MnemosyneEcto.TagKeysTest do
     insert_node_metadata(state, %{tenant_id: state.tenant_id, node_id: id, audience: encoded})
   end
 
-  defp owners(state, labels, audience) do
-    assert {:ok, owners, ^state} = TagKeys.owners(labels, audience, state)
-    owners
-  end
+  defp owners(state, labels, audience), do: TagKeys.owners(labels, audience, state)
 
   defp index!(state, tags), do: assert({:ok, ^state} = TagKeys.index(tags, state))
 
@@ -302,7 +299,7 @@ defmodule MnemosyneEcto.TagKeysRaceTest do
       assert {:error, {:owner_conflict, ["x"]}} = Task.await(second_writer, 10_000)
       Task.await(first_writer, 10_000)
 
-      assert {:ok, %{"x" => first_id}, _state} =
+      assert %{"x" => first_id} =
                Sandbox.unboxed_run(Postgres, fn -> TagKeys.owners(["x"], nil, state) end)
 
       assert first_id == first.id

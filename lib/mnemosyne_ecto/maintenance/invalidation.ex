@@ -8,53 +8,53 @@ defmodule MnemosyneEcto.Maintenance.Invalidation do
   alias MnemosyneEcto.Maintenance.Work
   alias MnemosyneEcto.Queries.NodeQueries
 
-  @public :erlang.term_to_binary(:repo, [:deterministic])
-
   @spec changed([String.t()], map()) :: {:ok, map()} | {:error, term()}
-  def changed([], s), do: {:ok, s}
+  def changed([], state), do: {:ok, state}
 
-  def changed(ids, s) do
-    roots = from n in NodeQueries.scoped(s), where: n.id in ^ids, select: n.id
-    linked = members(roots, s)
+  def changed(ids, state) do
+    roots = from n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id
+    linked = members(roots, state)
 
     tags =
-      from n in NodeQueries.scoped(s),
+      from n in NodeQueries.scoped(state),
         where: n.type == "tag",
         where: n.id in ^ids or n.id in subquery(linked),
         select: n.id
 
-    lexical = lexical_neighbors(tags, s)
-    peers = members(tags, s)
+    lexical = lexical_neighbors(tags, state)
+    peers = members(tags, state)
 
     facts =
-      from n in NodeQueries.scoped(s),
+      from n in NodeQueries.scoped(state),
         where: n.type == "semantic",
         where: n.id in ^ids or n.id in subquery(peers),
         select: n.id
 
     affected =
-      from n in NodeQueries.scoped(s),
+      from n in NodeQueries.scoped(state),
         where: n.type == "tag",
         where: n.id in subquery(tags) or n.id in subquery(lexical),
         select: n.id
 
-    with {:ok, _} <- Work.touch(:tags, affected, s),
-         {:ok, _} <- Work.touch(:semantics, facts, s),
-         do: Work.touch(:intents, intents(ids, s), s)
+    with {:ok, _} <- Work.touch(:tags, affected, state),
+         {:ok, _} <- Work.touch(:semantics, facts, state),
+         do: Work.touch(:intents, intents(ids, state), state)
   end
 
-  defp members(subjects, s) do
+  defp members(subjects, state) do
     edges =
-      from e in "#{s.prefix}edges",
-        where: e.tenant_id == ^s.tenant_id and e.repo_id == ^s.repo_id and e.type == "membership"
+      from e in "#{state.prefix}edges",
+        where:
+          e.tenant_id == ^state.tenant_id and e.repo_id == ^state.repo_id and
+            e.type == "membership"
 
     reverse = from e in edges, where: e.node_b in subquery(subjects), select: e.node_a
     from e in edges, where: e.node_a in subquery(subjects), select: e.node_b, union_all: ^reverse
   end
 
   # A changed tag may be either the short or the long side of a pair.
-  defp lexical_neighbors(tags, s) do
-    source = "#{s.prefix}tag_keys"
+  defp lexical_neighbors(tags, state) do
+    source = "#{state.prefix}tag_keys"
 
     from k in source,
       join: other in ^source,
@@ -63,7 +63,8 @@ defmodule MnemosyneEcto.Maintenance.Invalidation do
           other.audience_key == k.audience_key and other.value == k.value,
       where: ^matching_keys(),
       where:
-        k.tenant_id == ^s.tenant_id and k.repo_id == ^s.repo_id and k.node_id in subquery(tags),
+        k.tenant_id == ^state.tenant_id and k.repo_id == ^state.repo_id and
+          k.node_id in subquery(tags),
       select: other.node_id
   end
 
@@ -76,20 +77,8 @@ defmodule MnemosyneEcto.Maintenance.Invalidation do
     )
   end
 
-  defp intents(ids, s) do
-    query =
-      from n in NodeQueries.scoped(s),
-        left_join: m in ^"#{s.prefix}node_metadata",
-        on: m.tenant_id == n.tenant_id and m.node_id == n.id,
-        where: n.type == "intent"
-
-    audiences =
-      from [n, m] in query,
-        where: n.id in ^ids,
-        select: coalesce(m.audience, type(^@public, :binary))
-
-    from [n, m] in query,
-      where: coalesce(m.audience, type(^@public, :binary)) in subquery(audiences),
-      select: n.id
+  # A changed intent finds its nearest pair from its own side, so its peers stay asleep.
+  defp intents(ids, state) do
+    from n in NodeQueries.scoped(state), where: n.type == "intent" and n.id in ^ids, select: n.id
   end
 end

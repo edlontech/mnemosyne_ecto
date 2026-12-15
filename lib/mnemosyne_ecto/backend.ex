@@ -74,6 +74,7 @@ defmodule MnemosyneEcto.Backend do
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias MnemosyneEcto.Adapter
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Backfill
   alias MnemosyneEcto.Edges
   alias MnemosyneEcto.IngestionSerializer
@@ -154,7 +155,7 @@ defmodule MnemosyneEcto.Backend do
   def record_access(ids, at, state) do
     maintenance(:record_access, state, fn ->
       nodes = from n in NodeQueries.scoped(state), where: n.id in ^ids, select: n.id
-      at = DateTime.from_unix!(DateTime.to_unix(at, :microsecond), :microsecond)
+      at = NodeSerializer.to_utc_usec(at)
 
       query =
         from m in MetadataQueries.base(state),
@@ -174,7 +175,7 @@ defmodule MnemosyneEcto.Backend do
           ]
 
       # Take the scope lock before touching metadata, just like merges and exact reuse.
-      graph_transaction(state, fn ->
+      Work.graph_transaction(state, fn ->
         state.repo.update_all(query, [])
         {:ok, state}
       end)
@@ -182,15 +183,15 @@ defmodule MnemosyneEcto.Backend do
   end
 
   defp maintenance(operation, state, fun) do
-    ready!(operation, state)
+    result = if Backfill.ready?(state), do: fun.(), else: {:error, :backfill_incomplete}
 
-    case fun.() do
+    case result do
       {:error, :stale} = stale -> stale
       {:error, reason} -> {:error, storage_error(operation, reason)}
       result -> result
     end
   rescue
-    error in [StorageError, DBConnection.ConnectionError, Postgrex.Error, Exqlite.Error] ->
+    error in [DBConnection.ConnectionError, Postgrex.Error, Exqlite.Error] ->
       {:error, storage_error(operation, error)}
   end
 
@@ -254,7 +255,7 @@ defmodule MnemosyneEcto.Backend do
     Telemetry.span(:commit_ingestion, metadata, fn ->
       result =
         try do
-          graph_transaction(state, fn ->
+          Work.graph_transaction(state, fn ->
             commit_ingestion_transaction(record, changeset, state)
           end)
           |> normalize_commit_result(state)
@@ -290,7 +291,7 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:apply_changeset, metadata, fn ->
       result =
-        graph_transaction(state, fn ->
+        Work.graph_transaction(state, fn ->
           {resolved, _} = resolve_tags(changeset, state)
           persist_changeset(resolved, state)
           {:ok, state}
@@ -317,7 +318,7 @@ defmodule MnemosyneEcto.Backend do
 
     Telemetry.span(:delete_nodes, metadata, fn ->
       result =
-        graph_transaction(state, fn ->
+        Work.graph_transaction(state, fn ->
           removed =
             state.repo.all(
               from n in NodeQueries.scoped(state), where: n.id in ^node_ids, select: n.id
@@ -398,8 +399,8 @@ defmodule MnemosyneEcto.Backend do
         deduped =
           Enum.uniq_by(candidates, fn {node, _score} -> NodeProtocol.id(node) end)
 
-        nodes = hydrate!(Enum.map(deduped, &elem(&1, 0)), state)
-        result = {:ok, Enum.zip(nodes, Enum.map(deduped, &elem(&1, 1))), state}
+        {nodes, scores} = Enum.unzip(deduped)
+        result = {:ok, Enum.zip(Edges.hydrate(nodes, state), scores), state}
         {result, %{candidate_count: length(deduped)}}
       rescue
         e ->
@@ -449,7 +450,7 @@ defmodule MnemosyneEcto.Backend do
       |> Enum.uniq_by(& &1.id)
       |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
 
-    {:ok, hydrate!(nodes, state), state}
+    {:ok, Edges.hydrate(nodes, state), state}
   end
 
   @impl true
@@ -535,7 +536,7 @@ defmodule MnemosyneEcto.Backend do
 
   defp write_metadata(entries, state, write) do
     Work.transaction(state, fn ->
-      ready = lock_scope(state)
+      ready = Work.lock_scope(state)
       changed = if ready, do: audience_changes(entries, state), else: []
       invalidate!(changed, state)
       write.()
@@ -558,7 +559,9 @@ defmodule MnemosyneEcto.Backend do
     )
     |> state.repo.all()
     |> Enum.flat_map(fn {id, value} ->
-      if (decode_term(value) || :repo) != audience(entries, id), do: [id], else: []
+      if (Audience.decode(value) || :repo) != NodeMetadata.audience(entries, id),
+        do: [id],
+        else: []
     end)
   end
 
@@ -584,25 +587,6 @@ defmodule MnemosyneEcto.Backend do
     case missing do
       [] -> :ok
       keys -> {:error, storage_error(:init, "missing required options: #{inspect(keys)}")}
-    end
-  end
-
-  @doc false
-  @spec graph_transaction(map(), (-> {:ok, value} | {:error, term()})) ::
-          {:ok, value} | {:error, term()}
-        when value: var
-  def graph_transaction(state, fun) do
-    write = fn ->
-      activate!(state)
-      fun.()
-    end
-
-    case Work.transaction(state, write) do
-      {:error, {:owner_conflict, _}} = error ->
-        if state.repo.in_transaction?(), do: error, else: Work.transaction(state, write)
-
-      result ->
-        result
     end
   end
 
@@ -652,38 +636,6 @@ defmodule MnemosyneEcto.Backend do
       stored.payload_digest == supplied.payload_digest
   end
 
-  # Readiness is rechecked inside the write transaction; an empty scope without
-  # a checkpoint is activated with it, and an existing row is never overwritten.
-  defp activate!(state) do
-    source = "#{state.prefix}maintenance_backfill"
-
-    scope =
-      from p in source, where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id
-
-    row = %{tenant_id: state.tenant_id, repo_id: state.repo_id, phase: "done"}
-
-    # Serialize graph writers before reading owners. SQLite already holds the writer lock.
-    if match?({1, _}, state.repo.insert_all(source, [row], on_conflict: :nothing)) do
-      if state.repo.exists?(NodeQueries.scoped(state)),
-        do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
-
-      state.repo.update_all(update(scope, set: [ready: type(^true, :boolean)]), [])
-    end
-
-    unless lock_scope(state),
-      do: state.repo.rollback(storage_error(:activate, :backfill_incomplete))
-  end
-
-  defp lock_scope(state) do
-    scope =
-      from p in "#{state.prefix}maintenance_backfill",
-        where: p.tenant_id == ^state.tenant_id and p.repo_id == ^state.repo_id,
-        select: type(p.ready, :boolean)
-
-    query = if state.adapter == Adapter.Postgres, do: lock(scope, "FOR UPDATE"), else: scope
-    state.repo.one(query)
-  end
-
   defp ready!(operation, state) do
     Backfill.ready?(state) || raise storage_error(operation, :backfill_incomplete)
   end
@@ -692,11 +644,7 @@ defmodule MnemosyneEcto.Backend do
     query
     |> state.repo.all()
     |> Enum.map(&NodeSerializer.from_row(&1, state.adapter))
-    |> hydrate!(state)
-  end
-
-  defp hydrate!(nodes, state) do
-    with {:ok, hydrated, _} <- Edges.hydrate(nodes, state), do: hydrated
+    |> Edges.hydrate(state)
   end
 
   defp resolve_tags(changeset, state) do
@@ -715,15 +663,12 @@ defmodule MnemosyneEcto.Backend do
       |> MapSet.new()
 
     {updates, incoming} = Enum.split_with(tags, &MapSet.member?(existing, &1.id))
-    groups = Enum.group_by(incoming, &audience(changeset.metadata, &1.id))
+    groups = Enum.group_by(incoming, &NodeMetadata.audience(changeset.metadata, &1.id))
 
     owners =
-      for {scope, batch} <- groups, into: %{} do
-        batch
-        |> Enum.map(& &1.label)
-        |> TagKeys.owners(scope, state)
-        |> then(fn {:ok, found, _} -> {scope, found} end)
-      end
+      Map.new(groups, fn {audience, batch} ->
+        {audience, TagKeys.owners(Enum.map(batch, & &1.label), audience, state)}
+      end)
 
     current =
       owners
@@ -735,12 +680,15 @@ defmodule MnemosyneEcto.Backend do
 
     effective = Map.merge(current, changeset.metadata)
 
-    updates = Enum.group_by(updates, &audience(effective, &1.id))
+    updates = Enum.group_by(updates, &NodeMetadata.audience(effective, &1.id))
 
     rewrites =
-      for {scope, batch} <- groups,
-          scoped = Map.filter(owners[scope], fn {_, id} -> audience(effective, id) == scope end),
-          match <- tag_matches(batch, scoped, Map.get(updates, scope, [])),
+      for {audience, batch} <- groups,
+          owned =
+            Map.filter(owners[audience], fn {_, id} ->
+              NodeMetadata.audience(effective, id) == audience
+            end),
+          match <- tag_matches(batch, owned, Map.get(updates, audience, [])),
           into: %{},
           do: match
 
@@ -768,8 +716,6 @@ defmodule MnemosyneEcto.Backend do
 
     for {id, owner} <- matches, owner != nil and owner != id, do: {id, owner}
   end
-
-  defp audience(metadata, id), do: get_in(metadata, [id, Access.key(:audience)]) || :repo
 
   defp persist_changeset(changeset, state) do
     rows =
@@ -893,7 +839,7 @@ defmodule MnemosyneEcto.Backend do
         %{
           tenant_id: state.tenant_id,
           node_id: node_id,
-          audience: encode_term(meta.audience),
+          audience: Audience.encode(meta.audience),
           custom: meta.custom,
           access_count: meta.access_count,
           last_accessed_at: meta.last_accessed_at,
@@ -957,7 +903,7 @@ defmodule MnemosyneEcto.Backend do
 
   defp row_to_node_metadata(row) do
     %NodeMetadata{
-      audience: decode_term(row.audience),
+      audience: Audience.decode(row.audience),
       custom: row.custom || %{},
       access_count: row.access_count,
       last_accessed_at: row.last_accessed_at,
@@ -966,15 +912,6 @@ defmodule MnemosyneEcto.Backend do
       reward_count: row.reward_count
     }
   end
-
-  defp encode_term(nil), do: nil
-  defp encode_term(value), do: :erlang.term_to_binary(value, [:deterministic])
-
-  defp decode_term(nil), do: nil
-
-  # Decodes terms this module wrote via encode_term/1; `:safe` blocks atom creation.
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp decode_term(value), do: :erlang.binary_to_term(value, [:safe])
 
   defp storage_error(_operation, %StorageError{} = error), do: error
 

@@ -17,12 +17,13 @@ defmodule MnemosyneEcto.TagKeys do
   Audiences match exactly as in `Mnemosyne.AccessControl.View.scope/2`, with
   nil treated as `:repo`, so the audience key is never null. Every function is
   limited to the state's tenant and repo. Mutations run in
-  `c:Ecto.Repo.transaction/2`, so they join the caller's transaction.
+  `c:Ecto.Repo.transact/2`, so they join the caller's transaction.
   """
 
   import Ecto.Query
 
   alias Mnemosyne.Pipeline.TagKeys, as: LexicalKeys
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Queries.MetadataQueries
   alias MnemosyneEcto.Queries.NodeQueries
   alias MnemosyneEcto.Schema.TagKey
@@ -80,7 +81,7 @@ defmodule MnemosyneEcto.TagKeys do
   def reassign(ids, state) do
     transaction(state, fn ->
       held = owned(ids, state)
-      each_chunk(ids, &delete_all(scoped(state, &1), state))
+      each_chunk(ids, &state.repo.delete_all(scoped(state, &1)))
       elect(held, state)
     end)
   end
@@ -92,25 +93,22 @@ defmodule MnemosyneEcto.TagKeys do
   Labels are normalized with `Mnemosyne.Pipeline.TagKeys.normalize/1` and only
   the owner rows are read, never node data, embeddings or adjacency.
   """
-  @spec owners([String.t()], term(), map()) :: {:ok, %{String.t() => String.t()}, map()}
+  @spec owners([String.t()], term(), map()) :: %{String.t() => String.t()}
   def owners(labels, audience, state) do
-    audience_key = audience_key(audience)
+    audience_key = Audience.key(audience)
 
-    owners =
-      labels
-      |> Enum.map(&LexicalKeys.normalize/1)
-      |> Enum.uniq()
-      |> Enum.chunk_every(@batch)
-      |> Enum.flat_map(fn values ->
-        from(k in scoped(state),
-          where: k.kind == "owner" and k.audience_key == ^audience_key and k.value in ^values,
-          select: {k.value, k.node_id}
-        )
-        |> state.repo.all()
-      end)
-      |> Map.new()
-
-    {:ok, owners, state}
+    labels
+    |> Enum.map(&LexicalKeys.normalize/1)
+    |> Enum.uniq()
+    |> Enum.chunk_every(@batch)
+    |> Enum.flat_map(fn values ->
+      from(k in scoped(state),
+        where: k.kind == "owner" and k.audience_key == ^audience_key and k.value in ^values,
+        select: {k.value, k.node_id}
+      )
+      |> state.repo.all()
+    end)
+    |> Map.new()
   end
 
   defp elect([], _state), do: :ok
@@ -167,7 +165,12 @@ defmodule MnemosyneEcto.TagKeys do
                 asc: fragment("CASE WHEN ? = 'label' THEN 0 ELSE 1 END", k.kind),
                 desc:
                   fragment(
-                    "(SELECT count(*) FROM ? AS e WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_a = ? AND e.type = 'membership') + (SELECT count(*) FROM ? AS e WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_b = ? AND e.type = 'membership')",
+                    """
+                    (SELECT count(*) FROM ? AS e
+                     WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_a = ? AND e.type = 'membership')
+                    + (SELECT count(*) FROM ? AS e
+                     WHERE e.tenant_id = ? AND e.repo_id = ? AND e.node_b = ? AND e.type = 'membership')
+                    """,
                     identifier(^edges),
                     k.tenant_id,
                     k.repo_id,
@@ -217,7 +220,7 @@ defmodule MnemosyneEcto.TagKeys do
         )
       end)
 
-    delete_all(from(k in scoped(state), where: k.kind == "owner", where: ^matching), state)
+    state.repo.delete_all(from k in scoped(state), where: k.kind == "owner", where: ^matching)
   end
 
   defp audience_keys(ids, state) do
@@ -233,22 +236,13 @@ defmodule MnemosyneEcto.TagKeys do
         )
         |> state.repo.all()
       end)
-      |> Map.new(fn {id, audience} -> {id, audience_key(decode(audience))} end)
+      |> Map.new(fn {id, audience} -> {id, Audience.key(Audience.decode(audience))} end)
 
     case Enum.reject(ids, &is_map_key(found, &1)) do
       [] -> {:ok, found}
       missing -> {:error, {:missing, Enum.sort(missing)}}
     end
   end
-
-  # Re-encoding the decoded term keeps keys equal across encoder versions.
-  defp audience_key(audience), do: :erlang.term_to_binary(audience || :repo, [:deterministic])
-
-  defp decode(nil), do: nil
-
-  # Decodes audiences written by the backend's encode_term/1; `:safe` blocks atom creation.
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp decode(audience), do: :erlang.binary_to_term(audience, [:safe])
 
   defp row(state, audience_key, kind, value, node_id) do
     %{
@@ -271,19 +265,12 @@ defmodule MnemosyneEcto.TagKeys do
   end
 
   defp delete_discovery(ids, state),
-    do: delete_all(from(k in scoped(state, ids), where: k.kind != "owner"), state)
+    do: state.repo.delete_all(from(k in scoped(state, ids), where: k.kind != "owner"))
 
   defp each_chunk(ids, fun), do: ids |> Enum.chunk_every(@batch) |> Enum.each(fun)
 
-  defp delete_all(query, state), do: state.repo.delete_all(query)
-
   defp transaction(state, fun) do
-    result =
-      state.repo.transaction(fn ->
-        with {:error, reason} <- fun.(), do: state.repo.rollback(reason)
-      end)
-
-    with {:ok, _result} <- result, do: {:ok, state}
+    state.repo.transact(fn -> with :ok <- fun.(), do: {:ok, state} end)
   end
 
   defp scoped(state, ids) do

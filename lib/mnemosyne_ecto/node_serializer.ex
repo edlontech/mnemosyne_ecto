@@ -93,11 +93,14 @@ defmodule MnemosyneEcto.NodeSerializer do
     end
   end
 
-  # `created_at` may come from a caller-supplied `Trajectory.occurred_at`, which
-  # `:utc_datetime_usec` rejects unless it is UTC with microsecond precision.
-  defp to_utc_usec(nil), do: nil
+  @doc """
+  Shifts a datetime to UTC with microsecond precision, which `:utc_datetime_usec`
+  requires. Caller-supplied times such as `Trajectory.occurred_at` may have neither.
+  """
+  @spec to_utc_usec(DateTime.t() | nil) :: DateTime.t() | nil
+  def to_utc_usec(nil), do: nil
 
-  defp to_utc_usec(%DateTime{} = datetime) do
+  def to_utc_usec(%DateTime{} = datetime) do
     utc = DateTime.shift_zone!(datetime, "Etc/UTC")
     {microsecond, _precision} = utc.microsecond
     %{utc | microsecond: {microsecond, 6}}

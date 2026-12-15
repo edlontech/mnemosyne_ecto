@@ -20,6 +20,7 @@ defmodule MnemosyneEcto.Edges do
   alias Mnemosyne.Graph.Edge
   alias Mnemosyne.Graph.Node, as: NodeProtocol
   alias MnemosyneEcto.Adapter
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Queries.MetadataQueries
   alias MnemosyneEcto.Queries.NodeQueries
 
@@ -135,7 +136,7 @@ defmodule MnemosyneEcto.Edges do
   Only edges touching the requested IDs are read, in bounded batches. Every
   node gets all four edge types, with empty sets where it has no edges.
   """
-  @spec hydrate([struct()], map()) :: {:ok, [struct()], map()} | {:error, term()}
+  @spec hydrate([struct()], map()) :: [struct()]
   def hydrate(nodes, state) do
     ids = nodes |> Enum.map(&NodeProtocol.id/1) |> Enum.uniq()
 
@@ -151,12 +152,9 @@ defmodule MnemosyneEcto.Edges do
         |> update_in([edge.id, type], &MapSet.put(&1, edge.other))
       end)
 
-    hydrated =
-      Enum.map(nodes, fn node ->
-        %{node | links: Map.get(adjacency, NodeProtocol.id(node), Edge.empty_links())}
-      end)
-
-    {:ok, hydrated, state}
+    Enum.map(nodes, fn node ->
+      %{node | links: Map.get(adjacency, NodeProtocol.id(node), Edge.empty_links())}
+    end)
   end
 
   @doc """
@@ -172,7 +170,7 @@ defmodule MnemosyneEcto.Edges do
 
   def transfer(loser, survivor, state) do
     with {:ok, stored} <- scoped_audiences([loser, survivor], state),
-         [] <- Enum.reject([loser, survivor], &is_map_key(stored, &1)),
+         :ok <- all_stored([loser, survivor], stored),
          :ok <- same_audience([{loser, survivor, nil}], audiences(stored, %{})) do
       transaction(state, fn ->
         state.repo.insert_all(source(state), transfer_query(loser, survivor, state),
@@ -181,8 +179,12 @@ defmodule MnemosyneEcto.Edges do
 
         delete_incident([loser], state)
       end)
-    else
-      {:error, _reason} = error -> error
+    end
+  end
+
+  defp all_stored(ids, stored) do
+    case Enum.reject(ids, &is_map_key(stored, &1)) do
+      [] -> :ok
       missing -> {:error, {:missing, missing}}
     end
   end
@@ -234,8 +236,11 @@ defmodule MnemosyneEcto.Edges do
       |> Enum.split_with(&elem(&1, 1))
 
     case foreign do
-      [] -> {:ok, Map.new(stored, fn {id, _scoped, audience} -> {id, decode(audience)} end)}
-      _ -> {:error, {:cross_scope, foreign |> Enum.map(&elem(&1, 0)) |> Enum.sort()}}
+      [] ->
+        {:ok, Map.new(stored, fn {id, _scoped, audience} -> {id, Audience.decode(audience)} end)}
+
+      _ ->
+        {:error, {:cross_scope, foreign |> Enum.map(&elem(&1, 0)) |> Enum.sort()}}
     end
   end
 
@@ -254,12 +259,6 @@ defmodule MnemosyneEcto.Edges do
       ids -> {:error, {:audience_mismatch, Enum.sort(ids)}}
     end
   end
-
-  defp decode(nil), do: nil
-
-  # Decodes audiences written by the backend's encode_term/1; `:safe` blocks atom creation.
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp decode(audience), do: :erlang.binary_to_term(audience, [:safe])
 
   defp snapshot_links(node) do
     id = NodeProtocol.id(node)

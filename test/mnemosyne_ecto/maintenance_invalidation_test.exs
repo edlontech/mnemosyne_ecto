@@ -61,7 +61,7 @@ defmodule MnemosyneEcto.MaintenanceInvalidationTest do
     assert metadata == %{}
   end
 
-  test "intent revisions only wake their own audience and scope", %{state: s} do
+  test "an intent revision only wakes that intent", %{state: s} do
     for id <- ~w(a b private foreign) do
       insert_node(s, %{id: id, type: "intent", repo_id: if(id == "foreign", do: "r2", else: "r1")})
     end
@@ -74,6 +74,6 @@ defmodule MnemosyneEcto.MaintenanceInvalidationTest do
     insert_node_metadata(s, %{node_id: "a", audience: :erlang.term_to_binary(:repo)})
     assert {:ok, ^s} = Invalidation.changed(["a"], s)
     assert {:ok, items, _} = Work.claim_work(:intents, 5, s)
-    assert Enum.sort(Enum.map(items, & &1.id)) == ["a", "b"]
+    assert Enum.map(items, & &1.id) == ["a"]
   end
 end

@@ -28,7 +28,7 @@ defmodule MnemosyneEcto.EdgesTest do
 
   defp adjacency(state, ids) do
     nodes = Enum.map(ids, &semantic(&1, links(membership: ["stale-json"])))
-    assert {:ok, hydrated, ^state} = Edges.hydrate(nodes, state)
+    hydrated = Edges.hydrate(nodes, state)
     assert Enum.map(hydrated, & &1.id) == ids
     Map.new(hydrated, &{&1.id, &1.links})
   end

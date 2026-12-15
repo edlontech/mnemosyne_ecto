@@ -78,7 +78,7 @@ defmodule MnemosyneEcto.BackfillTest do
              {"A", "z", "membership"}
            ]
 
-    assert TagKeys.owners(["Elixir"], nil, state) === {:ok, %{"elixir" => "z"}, state}
+    assert TagKeys.owners(["Elixir"], nil, state) === %{"elixir" => "z"}
     assert Work.pending(state) === {:ok, %{tags: 1, intents: 1, semantics: 1}, state}
     assert {"verify", _} = checkpoint(repo)
     assert run(state) === {:ok, :ready}
@@ -151,8 +151,7 @@ defmodule MnemosyneEcto.BackfillTest do
                select: k.node_id
            ) == ["b", "c"]
 
-    assert TagKeys.owners(["Elixir", "Beam"], nil, state) ===
-             {:ok, %{"elixir" => "c", "beam" => "c"}, state}
+    assert TagKeys.owners(["Elixir", "Beam"], nil, state) === %{"elixir" => "c", "beam" => "c"}
 
     assert repo.all(from e in "copy_edges", select: {e.node_a, e.node_b, e.type}) == [
              {"a", "c", "membership"}

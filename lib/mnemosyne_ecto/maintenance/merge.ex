@@ -7,8 +7,7 @@ defmodule MnemosyneEcto.Maintenance.Merge do
 
   alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.NodeMetadata
-  alias MnemosyneEcto.Adapter
-  alias MnemosyneEcto.Backend
+  alias MnemosyneEcto.Audience
   alias MnemosyneEcto.Edges
   alias MnemosyneEcto.Maintenance.Invalidation
   alias MnemosyneEcto.Maintenance.Work
@@ -16,7 +15,6 @@ defmodule MnemosyneEcto.Maintenance.Merge do
   alias MnemosyneEcto.Queries.NodeQueries
   alias MnemosyneEcto.TagKeys
 
-  @public :erlang.term_to_binary(:repo, [:deterministic])
   @types %{tags: "tag", intents: "intent", semantics: "semantic"}
   @fields %{tags: [:label, :aliases], intents: [:description], semantics: [:proposition]}
 
@@ -25,16 +23,15 @@ defmodule MnemosyneEcto.Maintenance.Merge do
   def commit_merge(item, %{survivor: keep, loser: drop} = decision, state) do
     if keep != drop and is_map_key(item.dependencies, keep) and
          is_map_key(item.dependencies, drop) do
-      Backend.graph_transaction(state, fn -> transfer(item, decision, state) end)
+      Work.graph_transaction(state, fn -> transfer(item, decision, state) end)
     else
       {:error, :stale}
     end
   end
 
   defp transfer(item, %{survivor: keep, loser: drop} = decision, state) do
-    with {:ok, _} <- Work.validate(item, state),
+    with {:ok, _} <- Work.complete_work(item, state),
          {:ok, data, metadata} <- inputs(item, keep, drop, state),
-         {:ok, _} <- Work.complete_work(item, state),
          {:ok, _} <- Invalidation.changed([keep, drop], state),
          {:ok, _} <- Edges.transfer(drop, keep, state),
          updated = update_survivor(item.operation, data, decision, state),
@@ -58,13 +55,14 @@ defmodule MnemosyneEcto.Maintenance.Merge do
       |> Map.new()
 
     query = from m in MetadataQueries.base(state), where: m.node_id in ^ids, order_by: m.node_id
-    query = if state.adapter == Adapter.Postgres, do: lock(query, "FOR UPDATE"), else: query
-    metadata = Map.new(state.repo.all(query), &{&1.node_id, &1})
+    metadata = Map.new(state.repo.all(Work.lock_for(query, state, :update)), &{&1.node_id, &1})
 
     audiences =
-      Enum.uniq_by(ids, fn id -> get_in(metadata, [id, Access.key(:audience)]) || @public end)
+      ids
+      |> Enum.map(&(get_in(metadata, [&1, Access.key(:audience)]) || Audience.repo()))
+      |> Enum.uniq()
 
-    if map_size(rows) == length(ids) and length(audiences) == 1,
+    if map_size(rows) == length(ids) and match?([_], audiences),
       do: {:ok, rows[keep], metadata},
       else: {:error, :stale}
   end
@@ -119,6 +117,7 @@ defmodule MnemosyneEcto.Maintenance.Merge do
     end
   end
 
+  # The audience stays encoded: it is only carried over, and both rows share it.
   defp metadata(row), do: struct(NodeMetadata, Map.from_struct(row))
 
   defp reindex(:tags, keep, drop, data, state) do
